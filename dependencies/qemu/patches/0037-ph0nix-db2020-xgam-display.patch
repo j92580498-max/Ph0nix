@@ -1,0 +1,472 @@
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -120,6 +120,36 @@
+ #define DB2020_PROBE_GAM_SIZE 0x10000U
+ #define DB2020_PROBE_GAM_VERSION 0x00004100U
+ #define DB2020_PROBE_GAM_BUSY_OFFSET 0x1c08U
++/*
++ * Display window of the same XGAM block. The offsets and the wire format come
++ * from the W580 model of the same DB2020 generation
++ * (semakers/senew-emu, hw/arm/w580-lcd.inc): PDI orders at +0x1000, the
++ * picture transfer in PDICON at +0x1400 and the 2D copy queue in MMIACC at
++ * +0x1800. None of it has been measured on a K800i, so it stays behind
++ * probe-pdi and every path the model cannot take is logged, never guessed.
++ */
++#define DB2020_PROBE_PDI_ORDER_ADDR 0x11dcU
++#define DB2020_PROBE_PDI_RS_ADDR 0x111cU
++#define DB2020_PROBE_PDI_DATA_END 0x1100U
++#define DB2020_PROBE_PDI_READ_INDEX 0x10feU
++#define DB2020_PROBE_PDI_READ_CONTROL 0x11fcU
++#define DB2020_PROBE_PDI_READ_RESULT 0x11f4U
++/* R61505 answer to a register 0 read, as in the W580 model. */
++#define DB2020_PROBE_PDI_DEVICE_ID 0x1505U
++#define DB2020_PROBE_PDICON_TRIGGER 0x1404U
++#define DB2020_PROBE_PDICON_BUSY 0x1408U
++#define DB2020_PROBE_PDICON_PANEL 0x1440U
++#define DB2020_PROBE_PDICON_PANEL_BPP 0x1444U
++#define DB2020_PROBE_PDICON_POS 0x1448U
++#define DB2020_PROBE_PDICON_SIZE 0x144cU
++#define DB2020_PROBE_PDICON_ORIGIN 0x1450U
++#define DB2020_PROBE_PDICON_PITCH 0x1454U
++#define DB2020_PROBE_PDICON_BPP 0x1458U
++#define DB2020_PROBE_PDICON_ROTATION 0x1460U
++#define DB2020_PROBE_MMIACC_PORT 0x1804U
++#define DB2020_PROBE_MMIACC_STATUS 0x1808U
++#define DB2020_PROBE_GRAPHICS_BASE 0x20000000ULL
++#define DB2020_PROBE_GRAPHICS_SIZE 0x1000000U
+ #define DB2020_PROBE_NAND_BASE 0x24000000ULL
+ #define DB2020_PROBE_NAND_SIZE 0x1000U
+ #define DB2020_PROBE_NAND_DATA_OFFSET 0x04U
+@@ -320,6 +350,15 @@
+     uint16_t probe_f500_control_value;
+     DB2010Hash probe_hash_state;
+     uint32_t probe_gam_regs[DB2020_PROBE_GAM_SIZE / 4];
++    uint16_t probe_pdi_panel[256];
++    uint32_t probe_pdi_mmi_order;
++    uint32_t probe_pdi_mmi_arg[3];
++    unsigned probe_pdi_mmi_have;
++    unsigned probe_pdi_mmi_need;
++    uint64_t probe_pdi_regs_written;
++    uint64_t probe_pdi_reads;
++    uint64_t probe_pdi_frames;
++    uint64_t probe_pdi_copies;
+     uint32_t probe_nand_regs[DB2020_PROBE_NAND_SIZE / 4];
+     uint8_t *probe_nand_pages;
+     uint8_t probe_nand_buffer[DB2020_PROBE_NAND_PAGE_STRIDE];
+@@ -388,6 +427,7 @@
+     bool probe_hash;
+     bool probe_f500_control;
+     bool probe_gam_enabled;
++    bool probe_pdi;
+     bool probe_f9000000_enabled;
+     bool probe_bank_map_enabled;
+     bool probe_emc_config_enabled;
+@@ -2065,6 +2105,294 @@
+     .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+ };
+ 
++static uint32_t db2020_pdi_get(DB2020K800iMachineState *state, hwaddr offset,
++                               unsigned size)
++{
++    uint32_t value = 0;
++
++    memcpy(&value, (const uint8_t *)state->probe_gam_regs + offset, size);
++    return value;
++}
++
++static void db2020_pdi_set(DB2020K800iMachineState *state, hwaddr offset,
++                           unsigned size, uint32_t value)
++{
++    memcpy((uint8_t *)state->probe_gam_regs + offset, &value, size);
++}
++
++/*
++ * A PDI write of the panel registers. The firmware leaves the index/value
++ * pairs at the top of the data area and marks, in the RS bitmap at +0x11C,
++ * which 4-byte words belong to the transfer: the lowest set bit fixes its
++ * length (the pairs end at +0x100). A panel read puts the register index at
++ * +0xFE/+0xFF and expects the answer in byte 1 of +0x1F4; the program byte in
++ * +0x1FC decides which half of the 16-bit register goes there.
++ */
++static void db2020_pdi_order(DB2020K800iMachineState *state, uint32_t order)
++{
++    uint32_t rs;
++    unsigned lowest = 32;
++
++    if (order == 3) {
++        unsigned index = (db2020_pdi_get(state, DB2020_PROBE_PDI_READ_INDEX, 1)
++                          << 8) |
++                         db2020_pdi_get(state, DB2020_PROBE_PDI_READ_INDEX + 1,
++                                        1);
++        uint32_t control = db2020_pdi_get(state, DB2020_PROBE_PDI_READ_CONTROL,
++                                          4);
++        unsigned value = index == 0 ? DB2020_PROBE_PDI_DEVICE_ID :
++                         index < ARRAY_SIZE(state->probe_pdi_panel) ?
++                         state->probe_pdi_panel[index] : 0;
++        unsigned program = (control >> 16) & 0xff;
++
++        db2020_pdi_set(state, DB2020_PROBE_PDI_READ_RESULT, 4,
++                       ((program == 0x70 ? value >> 8 : value) & 0xff) << 8);
++        state->probe_pdi_reads++;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDI read index=0x%02x "
++                      "value=0x%04x control=0x%08" PRIx32 "\n",
++                      index, value, control);
++        return;
++    }
++    if (order != 1) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDI order=%" PRIu32
++                      " SIN MODELO\n", order);
++        return;
++    }
++    rs = db2020_pdi_get(state, DB2020_PROBE_PDI_RS_ADDR, 4);
++    if (!rs) {
++        return;
++    }
++    for (unsigned bit = 0; bit < 32; bit++) {
++        if (rs & (1U << bit)) {
++            lowest = bit;
++            break;
++        }
++    }
++    if (lowest > 30) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDI write rs=0x%08" PRIx32
++                      " lowest=%u: transfer size not modelled\n", rs, lowest);
++        return;
++    }
++    {
++        unsigned length = 34 - lowest;
++
++        if (length > 32 || (length & 3)) {
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDI write rs=0x%08" PRIx32
++                          " length=%u: transfer size not modelled\n",
++                          rs, length);
++            return;
++        }
++        for (unsigned i = 0; i + 3 < length; i += 4) {
++            hwaddr offset = DB2020_PROBE_PDI_DATA_END - length + i;
++            unsigned index, value;
++
++            if (((rs >> (30 - i)) & 3) != 3) {
++                continue;
++            }
++            index = (db2020_pdi_get(state, offset, 1) << 8) |
++                    db2020_pdi_get(state, offset + 1, 1);
++            value = (db2020_pdi_get(state, offset + 2, 1) << 8) |
++                    db2020_pdi_get(state, offset + 3, 1);
++            if (index < ARRAY_SIZE(state->probe_pdi_panel)) {
++                state->probe_pdi_panel[index] = value;
++            }
++            state->probe_pdi_regs_written++;
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDI panel reg=0x%02x "
++                          "<- 0x%04x\n", index, value);
++        }
++    }
++}
++
++/*
++ * A PDICON transfer copies one rectangle of the graphics memory to the panel.
++ * The panel is not modelled as separate storage: the K800i board already shows
++ * the guest framebuffer at 0x20e80000, which is also where the default origin
++ * (0xe80000) points, so a transfer from there changes nothing on screen and
++ * only the other origins have to be copied.
++ */
++static void db2020_pdicon_transfer(DB2020K800iMachineState *state,
++                                   uint32_t order)
++{
++    uint32_t panel = db2020_pdi_get(state, DB2020_PROBE_PDICON_PANEL, 4);
++    uint32_t panel_bpp = db2020_pdi_get(state, DB2020_PROBE_PDICON_PANEL_BPP,
++                                        4);
++    uint32_t pos = db2020_pdi_get(state, DB2020_PROBE_PDICON_POS, 4);
++    uint32_t size = db2020_pdi_get(state, DB2020_PROBE_PDICON_SIZE, 4);
++    uint32_t origin = db2020_pdi_get(state, DB2020_PROBE_PDICON_ORIGIN, 4);
++    uint32_t pitch = db2020_pdi_get(state, DB2020_PROBE_PDICON_PITCH, 4);
++    uint32_t bpp = db2020_pdi_get(state, DB2020_PROBE_PDICON_BPP, 4);
++    uint32_t rotation = db2020_pdi_get(state, DB2020_PROBE_PDICON_ROTATION, 4);
++    unsigned x = pos & 0x7ff;
++    unsigned y = (pos >> 16) & 0x7ff;
++    unsigned w = size & 0x7ff;
++    unsigned h = (size >> 16) & 0x7ff;
++    hwaddr src = DB2020_PROBE_GRAPHICS_BASE + origin;
++
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON order=%" PRIu32
++                  " x=%u y=%u w=%u h=%u origin=0x%08" PRIx32
++                  " pitch=%" PRIu32 " bpp=%" PRIu32 " rotation=%" PRIu32
++                  " panel=0x%08" PRIx32 "/%u\n", order, x, y, w, h, origin,
++                  pitch, bpp, rotation, panel, panel_bpp);
++    if (origin >= DB2020_PROBE_GRAPHICS_SIZE) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON origin outside the "
++                      "graphics memory: nothing copied\n");
++        return;
++    }
++    if (rotation) {
++        unsigned around = rotation == 3 ? 240 : 320;
++        unsigned along = rotation == 3 ? 320 : 240;
++        uint16_t *source, *out;
++
++        if (bpp != 16 || x || y || w != 240 || h != 320 ||
++            (rotation != 3 && rotation != 5 && rotation != 6) ||
++            pitch < around) {
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON rotation=%" PRIu32
++                          " rect=(%u,%u) %ux%u: not modelled\n",
++                          rotation, x, y, w, h);
++            return;
++        }
++        source = g_new(uint16_t, (size_t)pitch * along);
++        if (address_space_read(&address_space_memory, src,
++                               MEMTXATTRS_UNSPECIFIED, source,
++                               (size_t)pitch * along * 2) != MEMTX_OK) {
++            g_free(source);
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON rotation read "
++                          "failed\n");
++            return;
++        }
++        out = g_new(uint16_t, 240 * 320);
++        for (unsigned py = 0; py < 320; py++) {
++            for (unsigned px = 0; px < 240; px++) {
++                unsigned sx = rotation == 5 ? py :
++                              rotation == 6 ? around - 1 - py : 239 - px;
++                unsigned sy = rotation == 5 ? along - 1 - px :
++                              rotation == 6 ? px : 319 - py;
++
++                out[py * 240 + px] = source[sy * pitch + sx];
++            }
++        }
++        g_free(source);
++        address_space_write(&address_space_memory,
++                            DB2020_K800I_FRAMEBUFFER_BASE,
++                            MEMTXATTRS_UNSPECIFIED, out, 240 * 320 * 2);
++        g_free(out);
++        state->probe_pdi_frames++;
++        state->probe_pdi_copies++;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON rotated frame "
++                      "rotation=%" PRIu32 " origin=0x%08" PRIx32 "\n",
++                      rotation, origin);
++        return;
++    }
++    if (bpp != 16 || !w || !h || x + w > 240 || y + h > 320 || pitch < w) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON rect/format not "
++                      "modelled: nothing copied\n");
++        return;
++    }
++    if (src == DB2020_K800I_FRAMEBUFFER_BASE && pitch == 240) {
++        state->probe_pdi_frames++;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON source is the visible "
++                      "framebuffer itself: nothing to copy\n");
++        return;
++    }
++    for (unsigned row = 0; row < h; row++) {
++        uint16_t line[240];
++        hwaddr from = src + ((hwaddr)(y + row) * pitch + x) * 2;
++        hwaddr to = DB2020_K800I_FRAMEBUFFER_BASE +
++                    ((hwaddr)(y + row) * 240 + x) * 2;
++
++        if (address_space_read(&address_space_memory, from,
++                               MEMTXATTRS_UNSPECIFIED, line, w * 2) != MEMTX_OK
++            || address_space_write(&address_space_memory, to,
++                                   MEMTXATTRS_UNSPECIFIED, line,
++                                   w * 2) != MEMTX_OK) {
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON row %u: copy "
++                          "failed\n", row);
++            return;
++        }
++    }
++    state->probe_pdi_frames++;
++    state->probe_pdi_copies++;
++    {
++        uint16_t first = 0;
++
++        address_space_read(&address_space_memory,
++                           DB2020_K800I_FRAMEBUFFER_BASE +
++                           ((hwaddr)y * 240 + x) * 2,
++                           MEMTXATTRS_UNSPECIFIED, &first, 2);
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON copied %ux%u at "
++                      "(%u,%u), first=0x%04x\n", w, h, x, y, first);
++    }
++}
++
++/*
++ * MMIACC queue: one order word and its arguments on the same port. The only
++ * order worth modelling is 0x251, a copy inside the graphics memory that the
++ * firmware issues after every frame instead of doing the move itself.
++ */
++static void db2020_mmiacc_order(DB2020K800iMachineState *state, uint32_t value)
++{
++    if (!state->probe_pdi_mmi_need) {
++        state->probe_pdi_mmi_order = value;
++        state->probe_pdi_mmi_have = 0;
++        state->probe_pdi_mmi_need = value == 0x251 ? 3 :
++                                   (value & 0xff00) == 0x100 ? 1 : 0;
++        if (!state->probe_pdi_mmi_need) {
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: MMIACC order=0x%08" PRIx32
++                          " SIN MODELO\n", value);
++        }
++        return;
++    }
++    state->probe_pdi_mmi_arg[state->probe_pdi_mmi_have++] = value;
++    if (--state->probe_pdi_mmi_need) {
++        return;
++    }
++    if (state->probe_pdi_mmi_order != 0x251) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: MMIACC order=0x%08" PRIx32
++                      " arg=0x%08" PRIx32 " (no effect in the model)\n",
++                      state->probe_pdi_mmi_order,
++                      state->probe_pdi_mmi_arg[0]);
++        return;
++    }
++    {
++        uint32_t dst = state->probe_pdi_mmi_arg[0];
++        uint32_t from = state->probe_pdi_mmi_arg[1];
++        uint32_t words = state->probe_pdi_mmi_arg[2];
++        uint64_t bytes = (uint64_t)words * 4;
++
++        if (!bytes || dst >= DB2020_PROBE_GRAPHICS_SIZE ||
++            from >= DB2020_PROBE_GRAPHICS_SIZE ||
++            dst + bytes > DB2020_PROBE_GRAPHICS_SIZE ||
++            from + bytes > DB2020_PROBE_GRAPHICS_SIZE) {
++            qemu_log_mask(LOG_UNIMP, "db2020-k800i: MMIACC copy dst=0x%08" PRIx32
++                          " src=0x%08" PRIx32 " words=0x%08" PRIx32
++                          ": outside the graphics memory, not copied\n",
++                          dst, from, words);
++            return;
++        }
++        {
++            uint8_t *buffer = g_malloc(bytes);
++
++            if (address_space_read(&address_space_memory,
++                                   DB2020_PROBE_GRAPHICS_BASE + from,
++                                   MEMTXATTRS_UNSPECIFIED, buffer,
++                                   bytes) != MEMTX_OK ||
++                address_space_write(&address_space_memory,
++                                    DB2020_PROBE_GRAPHICS_BASE + dst,
++                                    MEMTXATTRS_UNSPECIFIED, buffer,
++                                    bytes) != MEMTX_OK) {
++                g_free(buffer);
++                qemu_log_mask(LOG_UNIMP, "db2020-k800i: MMIACC copy failed\n");
++                return;
++            }
++            g_free(buffer);
++        }
++        state->probe_pdi_copies++;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: MMIACC copy dst=0x%08" PRIx32
++                      " src=0x%08" PRIx32 " words=0x%08" PRIx32 " done\n",
++                      dst, from, words);
++    }
++}
++
+ static MemTxResult db2020_probe_gam_read(void *opaque, hwaddr addr,
+                                          uint64_t *value, unsigned size,
+                                          MemTxAttrs attrs)
+@@ -2073,13 +2401,22 @@
+     hwaddr offset;
+     uint32_t reg = 0;
+ 
+-    if (!state->probe_gam_enabled) {
++    if (!state->probe_gam_enabled && !state->probe_pdi) {
+         return MEMTX_DECODE_ERROR;
+     }
+     offset = addr;
+     if (offset > DB2020_PROBE_GAM_SIZE - size) {
+         return MEMTX_DECODE_ERROR;
+     }
++    if (state->probe_pdi && size == 4 &&
++        (offset == DB2020_PROBE_PDICON_BUSY ||
++         offset == DB2020_PROBE_MMIACC_STATUS)) {
++        *value = 0;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: XGAM status read addr=0x%08"
++                      PRIx64 " -> 0 (every transfer completes at once)\n",
++                      (uint64_t)(DB2020_PROBE_GAM_BASE + offset));
++        return MEMTX_OK;
++    }
+     memcpy(&reg, (const uint8_t *)state->probe_gam_regs + offset, size);
+     if (offset == DB2020_PROBE_GAM_BUSY_OFFSET && size == 4) {
+         reg &= ~0x0cU;
+@@ -2100,13 +2437,34 @@
+     DB2020K800iMachineState *state = opaque;
+     hwaddr offset;
+ 
+-    if (!state->probe_gam_enabled) {
++    if (!state->probe_gam_enabled && !state->probe_pdi) {
+         return MEMTX_DECODE_ERROR;
+     }
+     offset = addr;
+     if (offset > DB2020_PROBE_GAM_SIZE - size) {
+         return MEMTX_DECODE_ERROR;
+     }
++    if (state->probe_pdi) {
++        if (offset == DB2020_PROBE_PDI_ORDER_ADDR && size == 4) {
++            db2020_pdi_order(state, (uint32_t)value);
++            state->probe_gam_regs[offset / 4] = 0;      /* consumed */
++            return MEMTX_OK;
++        }
++        if (offset == DB2020_PROBE_PDICON_TRIGGER && size == 4) {
++            if (value == 2 || value == 3) {
++                db2020_pdicon_transfer(state, (uint32_t)value);
++            } else {
++                qemu_log_mask(LOG_UNIMP, "db2020-k800i: PDICON order=%" PRIu64
++                              " SIN MODELO\n", value);
++            }
++            state->probe_gam_regs[offset / 4] = 0;      /* consumed */
++            return MEMTX_OK;
++        }
++        if (offset == DB2020_PROBE_MMIACC_PORT && size == 4) {
++            /* The port keeps the last order when read back, as on the W580. */
++            db2020_mmiacc_order(state, (uint32_t)value);
++        }
++    }
+     qemu_log_mask(LOG_UNIMP, "db2020-k800i: GAM write addr=0x%08" PRIx64
+                   " size=%u value=0x%08" PRIx64 "\n",
+                   (uint64_t)(DB2020_PROBE_GAM_BASE + addr), size,
+@@ -2679,6 +3037,15 @@
+     dbhash_reset(&state->probe_hash_state);
+     memset(state->probe_gam_regs, 0, sizeof(state->probe_gam_regs));
+     state->probe_gam_regs[0] = DB2020_PROBE_GAM_VERSION;
++    memset(state->probe_pdi_panel, 0, sizeof(state->probe_pdi_panel));
++    state->probe_pdi_mmi_order = 0;
++    memset(state->probe_pdi_mmi_arg, 0, sizeof(state->probe_pdi_mmi_arg));
++    state->probe_pdi_mmi_have = 0;
++    state->probe_pdi_mmi_need = 0;
++    state->probe_pdi_regs_written = 0;
++    state->probe_pdi_reads = 0;
++    state->probe_pdi_frames = 0;
++    state->probe_pdi_copies = 0;
+     memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
+     if (state->probe_emc_config_enabled) {
+         state->probe_setup_words[DB2020_SETUP_EMC_CONFIG] = (DB2020ProbeWord) {
+@@ -3202,6 +3569,16 @@
+     DB2020_K800I_MACHINE(obj)->probe_gam_enabled = enable;
+ }
+ 
++static bool db2020_get_probe_pdi(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_pdi;
++}
++
++static void db2020_set_probe_pdi(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_pdi = enable;
++}
++
+ static bool db2020_get_probe_f9050000(Object *obj, Error **errp)
+ {
+     return DB2020_K800I_MACHINE(obj)->probe_f9050000_enabled;
+@@ -3590,7 +3967,7 @@
+                                     &state->probe_iram_region);
+     }
+ 
+-    if (state->probe_gam_enabled) {
++    if (state->probe_gam_enabled || state->probe_pdi) {
+         memory_region_init_io(&state->probe_gam, OBJECT(machine),
+                               &db2020_probe_gam_ops, state,
+                               "db2020-k800i.probe-gam",
+@@ -3869,6 +4246,11 @@
+                                    db2020_set_probe_gam);
+     object_class_property_set_description(oc, "probe-gam",
+                                           "Model GAM registers at 0xf7000000 with version 0x4100 (default off)");
++    object_class_property_add_bool(oc, "probe-pdi",
++                                   db2020_get_probe_pdi,
++                                   db2020_set_probe_pdi);
++    object_class_property_set_description(oc, "probe-pdi",
++                                          "Model the XGAM display window: PDI panel orders, PDICON transfers and MMIACC copies (default off)");
+     object_class_property_add_bool(oc, "probe-f9000000",
+                                    db2020_get_probe_f9000000,
+                                    db2020_set_probe_f9000000);

@@ -775,6 +775,27 @@
         "target/arm/cpu.h": "6da8456240b0e474d510525c9a7d29b733826ae3c0c78eac38f380c9b521d1a1",
         "target/arm/tcg/op_helper.c": "332c25c5b8bc1f0f86c0329cf29b7da49ee5d57bf1ac0d8b88c5a04e7b728b68"
       }
+    },
+    {
+      "path": "patches/0035-ph0nix-db2020-fa-mailbox.patch",
+      "sha256": "2ecadacf20416532e065ada21f487c56ecedd2e873a4e51fcee4727de87341b6",
+      "files": {
+        "hw/arm/db2020-k800i.c": "ee9222ac131dffc3b62bbbb2497aac66ba0e560f3b8e8f35676e1caeb3d110a6"
+      }
+    },
+    {
+      "path": "patches/0036-ph0nix-db2020-latch-all.patch",
+      "sha256": "30f3b894be7a2c12a22b5a6f601df1a101c40967533d8200bf65f484aa14a22b",
+      "files": {
+        "hw/arm/db2020-k800i.c": "10b40c51fe35f2a21e1284fd4424906fecc6b82f991a0d5df26243eb924e95e9"
+      }
+    },
+    {
+      "path": "patches/0037-ph0nix-db2020-xgam-display.patch",
+      "sha256": "0799d9fb0251308c2c431134f4dfb621ddf48b44c87ca73a340eb30bec4a57f8",
+      "files": {
+        "hw/arm/db2020-k800i.c": "046afe779201f6131d600aa7511bc58967bd37bf0687e8939a8e7aef5585ab91"
+      }
     }
   ],
   "original_fork_commit": "0e1b026cf74a271e04fecc8922998885e6c9181c"

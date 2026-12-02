@@ -1,0 +1,167 @@
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -109,9 +109,13 @@
+ #define DB2020_PROBE_HASH_BASE 0xf9030000U
+ #define DB2020_PROBE_F500_CONTROL_ADDR 0xf5000800U
+ #define DB2020_PROBE_FA_CONTROL_BASE 0xfa020000U
+-#define DB2020_PROBE_FA_PREPARE_ADDR 0xfa040008U
+-#define DB2020_PROBE_FA_MASK_ADDR 0xfa04000cU
+-#define DB2020_PROBE_FA_PENDING_ADDR 0xfa040010U
++#define DB2020_PROBE_FA_PAGE_BASE 0xfa040000U
++#define DB2020_PROBE_FA_PAGE_SIZE 0x100U
++#define DB2020_PROBE_FA_DSP_CMD 0xfa040024U
++#define DB2020_PROBE_FA_DSP_ADDR 0xfa040028U
++#define DB2020_PROBE_FA_DSP_DATA 0xfa04002cU
++/* A 23-bit halfword address reaches four million words, as in the W580 model. */
++#define DB2020_PROBE_FA_DSP_WORDS 0x400000U
+ #define DB2020_PROBE_GAM_BASE 0xf7000000ULL
+ #define DB2020_PROBE_GAM_SIZE 0x10000U
+ #define DB2020_PROBE_GAM_VERSION 0x00004100U
+@@ -308,7 +312,10 @@
+     uint16_t probe_f9000000_values[DB2020_PROBE_F9000000_SIZE];
+     uint16_t probe_syscon_values[ARRAY_SIZE(db2020_syscon_probe_addresses)];
+     uint16_t probe_fa_control[ARRAY_SIZE(db2020_fa_probe_control_offsets)];
+-    uint32_t probe_fa_mask;
++    uint8_t probe_fa_latch[DB2020_PROBE_FA_PAGE_SIZE];
++    uint32_t *probe_fa_dsp;
++    uint64_t probe_fa_dsp_writes;
++    uint64_t probe_fa_dsp_reads;
+     uint32_t keypad_control;
+     uint16_t probe_f500_control_value;
+     DB2010Hash probe_hash_state;
+@@ -1653,6 +1660,29 @@
+     return false;
+ }
+ 
++static uint32_t db2020_fa_latch_get(DB2020K800iMachineState *state, hwaddr addr,
++                                    unsigned size)
++{
++    uint32_t value = 0;
++
++    memcpy(&value, &state->probe_fa_latch[addr - DB2020_PROBE_FA_PAGE_BASE],
++           size);
++    return value;
++}
++
++static void db2020_fa_latch_set(DB2020K800iMachineState *state, hwaddr addr,
++                                unsigned size, uint32_t value)
++{
++    memcpy(&state->probe_fa_latch[addr - DB2020_PROBE_FA_PAGE_BASE], &value,
++           size);
++}
++
++/*
++ * The W580 model of the same SoC keeps 0xfa040000..0xfa0400ff as a passive
++ * latch except for the DSP memory port: 0x28 holds an address in halfwords,
++ * 0x2c the data and 0x24 the command (1 stores, 2 loads, then self-clears).
++ * No K800i register map in that page has been measured, so the rest latches.
++ */
+ static bool db2020_probe_fa_access(DB2020K800iMachineState *state,
+                                   hwaddr addr, uint64_t *value,
+                                   unsigned size, bool write)
+@@ -1660,39 +1690,70 @@
+     if (!state->probe_fa_enabled) {
+         return false;
+     }
+-    if (size == 4 && addr == DB2020_PROBE_FA_PREPARE_ADDR) {
+-        /* Startup issues the prepare command with no peer traffic yet. */
+-        return write && *value == 1;
+-    }
+-    if (size == 4 && addr == DB2020_PROBE_FA_MASK_ADDR) {
+-        if (write) {
+-            state->probe_fa_mask = *value;
+-        } else {
+-            *value = state->probe_fa_mask;
++    if (size == 2 && addr >= DB2020_PROBE_FA_CONTROL_BASE &&
++        addr <= DB2020_PROBE_FA_CONTROL_BASE + 0x3e) {
++        for (unsigned index = 0;
++             index < ARRAY_SIZE(db2020_fa_probe_control_offsets); index++) {
++            if (addr == DB2020_PROBE_FA_CONTROL_BASE +
++                        db2020_fa_probe_control_offsets[index]) {
++                if (write) {
++                    state->probe_fa_control[index] = *value;
++                } else {
++                    *value = state->probe_fa_control[index];
++                }
++                return true;
++            }
+         }
+-        return true;
+-    }
+-    if (!write && size == 4 && addr == DB2020_PROBE_FA_PENDING_ADDR) {
+-        *value = 0;
+-        return true;
++        return false;
+     }
+-    if (size != 2 || addr < DB2020_PROBE_FA_CONTROL_BASE ||
+-        addr > DB2020_PROBE_FA_CONTROL_BASE + 0x3e) {
++    if (size > 4 || addr < DB2020_PROBE_FA_PAGE_BASE ||
++        addr + size > DB2020_PROBE_FA_PAGE_BASE + DB2020_PROBE_FA_PAGE_SIZE) {
+         return false;
+     }
+-    for (unsigned index = 0; index < ARRAY_SIZE(db2020_fa_probe_control_offsets);
+-         index++) {
+-        if (addr == DB2020_PROBE_FA_CONTROL_BASE +
+-                    db2020_fa_probe_control_offsets[index]) {
+-            if (write) {
+-                state->probe_fa_control[index] = *value;
++    if (!write) {
++        *value = db2020_fa_latch_get(state, addr, size);
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: FA read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 "\n",
++                      (uint64_t)addr, size, *value);
++        return true;
++    }
++    if (size == 4 && addr == DB2020_PROBE_FA_DSP_CMD) {
++        uint32_t command = (uint32_t)*value;
++        uint32_t index =
++            (db2020_fa_latch_get(state, DB2020_PROBE_FA_DSP_ADDR, 4) &
++             0x7fffffU) >> 1;
++
++        if (command == 1 || command == 2) {
++            if (!state->probe_fa_dsp) {
++                state->probe_fa_dsp =
++                    g_new0(uint32_t, DB2020_PROBE_FA_DSP_WORDS);
++            }
++            if (command == 1) {
++                state->probe_fa_dsp[index] =
++                    db2020_fa_latch_get(state, DB2020_PROBE_FA_DSP_DATA, 4);
++                state->probe_fa_dsp_writes++;
+             } else {
+-                *value = state->probe_fa_control[index];
++                db2020_fa_latch_set(state, DB2020_PROBE_FA_DSP_DATA, 4,
++                                    state->probe_fa_dsp[index]);
++                state->probe_fa_dsp_reads++;
+             }
++            qemu_log_mask(LOG_UNIMP,
++                          "db2020-k800i: FA dsp %s index=0x%06" PRIx32
++                          " data=0x%08" PRIx32 " (w=%" PRIu64
++                          " r=%" PRIu64 ")\n",
++                          command == 1 ? "store" : "load", index,
++                          db2020_fa_latch_get(state, DB2020_PROBE_FA_DSP_DATA, 4),
++                          state->probe_fa_dsp_writes,
++                          state->probe_fa_dsp_reads);
++            db2020_fa_latch_set(state, DB2020_PROBE_FA_DSP_CMD, 4, 0);
+             return true;
+         }
+     }
+-    return false;
++    db2020_fa_latch_set(state, addr, size, (uint32_t)*value);
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: FA latch addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n",
++                  (uint64_t)addr, size, *value);
++    return true;
+ }
+ 
+ static bool db2020_probe_hash_access(DB2020K800iMachineState *state,
+@@ -2595,7 +2656,9 @@
+     state->probe_dma_sync = 0;
+     memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+     memset(state->probe_fa_control, 0, sizeof(state->probe_fa_control));
+-    state->probe_fa_mask = 0;
++    memset(state->probe_fa_latch, 0, sizeof(state->probe_fa_latch));
++    state->probe_fa_dsp_writes = 0;
++    state->probe_fa_dsp_reads = 0;
+     state->keypad_control = 0;
+     state->probe_f500_control_value = 0;
+     dbhash_reset(&state->probe_hash_state);
