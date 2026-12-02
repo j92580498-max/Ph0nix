@@ -14,7 +14,7 @@ concurrency:
 jobs:
   engine:
     runs-on: [self-hosted, Linux, X64, ph0nix-ct100]
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       PYTHONPATH: src
     steps:
@@ -40,6 +40,35 @@ jobs:
             echo "prepare: init exit $?"
           fi
           echo "prepare: end"
+      - name: Install meson and ninja
+        run: |
+          tools="$RUNNER_TEMP/buildtools"
+          extra=""
+          if python3 -m venv "$tools" && [ -x "$tools/bin/python" ]; then
+            py="$tools/bin/python"
+            bindir="$tools/bin"
+          else
+            py="python3"
+            bindir="$HOME/.local/bin"
+            extra="--user"
+          fi
+          ok=0
+          for index in https://pypi.org/simple \
+                       https://mirrors.aliyun.com/pypi/simple \
+                       https://pypi.tuna.tsinghua.edu.cn/simple; do
+            echo "pip index: $index"
+            if "$py" -m pip install --quiet --disable-pip-version-check $extra \
+                 --break-system-packages --index-url "$index" 'meson>=1.4' ninja; then
+              ok=1
+              break
+            fi
+          done
+          if [ "$ok" = 0 ]; then
+            echo "could not install meson and ninja" >&2
+            exit 1
+          fi
+          echo "$bindir" >> "$GITHUB_PATH"
+          "$bindir/meson" --version
       - name: Check the build toolchain
         run: |
           cc --version | head -1
