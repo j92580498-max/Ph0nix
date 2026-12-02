@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   engine:
-    runs-on: [self-hosted, Linux, X64, ph0nix-owner]
+    runs-on: [self-hosted, Linux, X64, ph0nix-ct100]
     timeout-minutes: 60
     env:
       PYTHONPATH: src
