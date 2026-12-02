@@ -1,0 +1,46 @@
+name: K800i QEMU (DB2020)
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev/k800i-db2020]
+    paths:
+      - dependencies/qemu/**
+      - .github/workflows/k800i-qemu.yml
+permissions:
+  contents: read
+concurrency:
+  group: k800i-qemu-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  engine:
+    if: github.repository == 'j92580498-max/Ph0nix'
+    runs-on: [self-hosted, Linux, X64, ph0nix-owner]
+    timeout-minutes: 60
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned QEMU source
+        run: |
+          if ! python3 -m db2010.development.source check; then
+            git submodule deinit -f -- qemu || true
+            python3 -m db2010.development.source init
+          fi
+      - name: Check the build toolchain
+        run: |
+          cc --version | head -1
+          meson --version
+          ninja --version
+          pkg-config --modversion glib-2.0 gmodule-2.0 pixman-1
+      - name: Build qemu-system-arm
+        run: python3 -m db2010.development.build --jobs "$(nproc)"
+      - name: Smoke test the DB2020 K800i machine
+        run: |
+          engine=qemu/build/qemu-system-arm
+          "$engine" -machine help | grep -E '^db2020-k800i\s' >/dev/null
+          sha256sum "$engine"
+          timeout 3 "$engine" -machine db2020-k800i,probe-pdi=on \
+            -nodefaults -display none -monitor none -serial none || test $? -eq 124
+          echo 'DB2020 K800i engine built and started.'
