@@ -10,7 +10,7 @@ permissions:
   contents: read
 concurrency:
   group: k800i-qemu-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   engine:
     runs-on: [self-hosted, Linux, X64, ph0nix-ct100]
@@ -21,12 +21,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Show runner resources
+        continue-on-error: true
+        run: |
+          df -h . || true
+          free -m || true
+          nproc
+          ulimit -a || true
       - name: Prepare the pinned QEMU source
         run: |
-          if ! python3 -m db2010.development.source check; then
+          echo "prepare: start"
+          if python3 -m db2010.development.source check; then
+            echo "prepare: source already matches the lock"
+          else
+            echo "prepare: check failed, recreating the submodule"
             git submodule deinit -f -- qemu || true
             python3 -m db2010.development.source init
+            echo "prepare: init exit $?"
           fi
+          echo "prepare: end"
       - name: Check the build toolchain
         run: |
           cc --version | head -1
