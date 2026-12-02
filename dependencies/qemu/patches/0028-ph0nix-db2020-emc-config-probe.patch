@@ -1,0 +1,114 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -36,6 +36,7 @@
+ #define DB2020_PROBE_PLL_LOCK BIT(0)
+ #define DB2020_PROBE_PLL_DELAY_NS (150 * SCALE_US)
+ #define DB2020_PROBE_BANK_MAP_ADDR 0x14000028U
++#define DB2020_PROBE_EMC_CONFIG_ADDR 0x14000030U
+ #define DB2020_PROBE_POWER_ADDR 0xf9050058U
+ #define DB2020_TCM_BASE_MASK 0xfffff000U
+ #define DB2020_TCM_ENABLE 1U
+@@ -50,8 +51,11 @@ static const struct {
+     { "ITCM", 64 * KiB, 7 << 2 },
+ };
+ 
++enum { DB2020_SETUP_EMC_CONFIG };
++
+ static const hwaddr db2020_setup_probe_addresses[] = {
+-    0x14000030, 0x14000034, 0x14000038, 0x1400003c, 0x14000040,
++    [DB2020_SETUP_EMC_CONFIG] = DB2020_PROBE_EMC_CONFIG_ADDR,
++    0x14000034, 0x14000038, 0x1400003c, 0x14000040,
+ };
+ 
+ static const hwaddr db2020_bank_probe_addresses[] = {
+@@ -83,6 +87,7 @@ struct DB2020K800iMachineState {
+     uint32_t probe_write_value;
+     uint32_t probe_bank_map_initial;
+     uint32_t probe_bank_map_value;
++    uint32_t probe_emc_config_initial;
+     DB2020ProbeWord probe_setup_words[ARRAY_SIZE(db2020_setup_probe_addresses)];
+     DB2020ProbeWord probe_bank_words[ARRAY_SIZE(db2020_bank_probe_addresses)];
+     uint16_t probe_halfword_initial;
+@@ -93,6 +98,7 @@ struct DB2020K800iMachineState {
+     uint16_t probe_pll_value;
+     int64_t probe_pll_ready_ns;
+     bool probe_bank_map_enabled;
++    bool probe_emc_config_enabled;
+     bool probe_power_enabled;
+     bool probe_reg_enabled;
+     bool probe_reg_latch;
+@@ -116,6 +122,9 @@ static DB2020ProbeWord *db2020_probe_word(DB2020K800iMachineState *state,
+     if (size != 4) {
+         return NULL;
+     }
++    if (state->probe_emc_config_enabled && addr == DB2020_PROBE_EMC_CONFIG_ADDR) {
++        return &state->probe_setup_words[DB2020_SETUP_EMC_CONFIG];
++    }
+     if (state->probe_setup_latches) {
+         for (unsigned index = 0;
+              index < ARRAY_SIZE(db2020_setup_probe_addresses); index++) {
+@@ -445,6 +454,28 @@ static void db2020_set_probe_power(Object *obj, Visitor *visitor,
+     }
+ }
+ 
++static void db2020_get_probe_emc_config(Object *obj, Visitor *visitor,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    uint32_t initial = DB2020_K800I_MACHINE(obj)->probe_emc_config_initial;
++
++    visit_type_uint32(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_emc_config(Object *obj, Visitor *visitor,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t initial;
++
++    if (visit_type_uint32(visitor, name, &initial, errp)) {
++        state->probe_emc_config_initial = initial;
++        state->probe_emc_config_enabled = true;
++    }
++}
++
+ static void db2020_probe_reset(void *opaque)
+ {
+     DB2020K800iMachineState *state = opaque;
+@@ -458,6 +489,12 @@ static void db2020_probe_reset(void *opaque)
+     state->probe_pll_ready_ns = 0;
+     memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+     memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
++    if (state->probe_emc_config_enabled) {
++        state->probe_setup_words[DB2020_SETUP_EMC_CONFIG] = (DB2020ProbeWord) {
++            .value = state->probe_emc_config_initial,
++            .written = true,
++        };
++    }
+     memset(state->probe_bank_words, 0, sizeof(state->probe_bank_words));
+ }
+ 
+@@ -766,7 +803,8 @@ static void db2020_k800i_init(MachineState *machine)
+     if (state->probe_reg_latch || state->probe_halfword_enabled ||
+         state->probe_write_latch || state->probe_setup_latches ||
+         state->probe_bank_latches || state->probe_bank_map_enabled ||
+-        state->probe_power_enabled || state->probe_syscon) {
++        state->probe_power_enabled || state->probe_syscon ||
++        state->probe_emc_config_enabled) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -856,6 +894,11 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                               db2020_set_probe_bank_map, NULL, NULL);
+     object_class_property_set_description(oc, "probe-14000028",
+                                           "Initial value of probe word latch at 0x14000028");
++    object_class_property_add(oc, "probe-14000030", "uint32",
++                              db2020_get_probe_emc_config,
++                              db2020_set_probe_emc_config, NULL, NULL);
++    object_class_property_set_description(oc, "probe-14000030",
++                                          "Initial value of probe word latch at 0x14000030");
+     object_class_property_add(oc, "probe-f9050058", "uint16",
+                               db2020_get_probe_power,
+                               db2020_set_probe_power, NULL, NULL);

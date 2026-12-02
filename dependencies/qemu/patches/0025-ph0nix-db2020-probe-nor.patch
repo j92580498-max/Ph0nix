@@ -1,0 +1,99 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -6,6 +6,7 @@
+     bool
+     depends on ARM && TCG
+     select GENERIC_LOADER
++    select PFLASH_CFI02
+ 
+ config ARM_VIRT
+     bool
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -1,5 +1,6 @@
+ #include "qemu/osdep.h"
+ #include "hw/arm/machines-qom.h"
++#include "hw/block/flash.h"
+ #include "hw/core/loader.h"
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
+@@ -9,11 +10,16 @@
+ #include "qemu/main-loop.h"
+ #include "qemu/units.h"
+ #include "system/address-spaces.h"
++#include "system/block-backend-global-state.h"
++#include "system/blockdev.h"
+ #include "system/reset.h"
+ #include "target/arm/cpregs.h"
+ 
+ #define TYPE_DB2020_K800I_MACHINE MACHINE_TYPE_NAME("db2020-k800i")
+ #define DB2020_ADDRESS_SPACE_SIZE (1ULL << 32)
++#define DB2020_PROBE_NOR_BASE 0x44000000ULL
++#define DB2020_PROBE_NOR_SIZE (64 * MiB)
++#define DB2020_PROBE_NOR_SECTOR_SIZE (128 * KiB)
+ #define DB2020_EARLY_RAM_BASE 0xf3000000ULL
+ #define DB2020_EARLY_RAM_SIZE (4 * KiB)
+ #define DB2020_PROBE_WORK_RAM_BASE 0x20000000ULL
+@@ -515,7 +521,7 @@
+ }
+ 
+ static void db2020_boot_rom_init(DB2020K800iMachineState *state,
+-                                 MemoryRegion *system_memory)
++                                 MemoryRegion *system_memory, bool has_nor)
+ {
+     MachineState *machine = MACHINE(state);
+     g_autofree char *path = qemu_find_file(QEMU_FILE_TYPE_BIOS, machine->firmware);
+@@ -536,6 +542,10 @@
+     }
+     if (state->probe_work_ram_enabled && size > DB2020_PROBE_WORK_RAM_BASE) {
+         error_report("db2020-k800i: Boot ROM overlaps probe work RAM");
++        exit(EXIT_FAILURE);
++    }
++    if (has_nor && size > DB2020_PROBE_NOR_BASE) {
++        error_report("db2020-k800i: Boot ROM overlaps probe NOR");
+         exit(EXIT_FAILURE);
+     }
+ 
+@@ -552,6 +562,7 @@
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(machine);
+     MemoryRegion *system_memory = get_system_memory();
++    DriveInfo *nor = drive_get(IF_PFLASH, 0, 0);
+     CPUState *cpu;
+ 
+     if (state->probe_reg_latch && !state->probe_reg_enabled) {
+@@ -573,6 +584,11 @@
+         state->ram_base < DB2020_PROBE_WORK_RAM_BASE + DB2020_PROBE_WORK_RAM_SIZE &&
+         state->ram_base + machine->ram_size > DB2020_PROBE_WORK_RAM_BASE) {
+         error_report("db2020-k800i: probe RAM overlaps probe work RAM");
++        exit(EXIT_FAILURE);
++    }
++    if (nor && state->ram_base < DB2020_PROBE_NOR_BASE + DB2020_PROBE_NOR_SIZE &&
++        state->ram_base + machine->ram_size > DB2020_PROBE_NOR_BASE) {
++        error_report("db2020-k800i: probe RAM overlaps probe NOR");
+         exit(EXIT_FAILURE);
+     }
+ 
+@@ -582,7 +598,19 @@
+     memory_region_add_subregion_overlap(system_memory, 0, &state->unmapped, -1);
+     memory_region_add_subregion(system_memory, state->ram_base, machine->ram);
+     if (machine->firmware) {
+-        db2020_boot_rom_init(state, system_memory);
++        db2020_boot_rom_init(state, system_memory, nor != NULL);
++    }
++    if (nor) {
++        BlockBackend *blk = blk_by_legacy_dinfo(nor);
++
++        if (blk_supports_write_perm(blk)) {
++            error_report("db2020-k800i: probe NOR requires readonly=on");
++            exit(EXIT_FAILURE);
++        }
++        pflash_cfi02_register(DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
++                              DB2020_PROBE_NOR_SIZE, blk,
++                              DB2020_PROBE_NOR_SECTOR_SIZE, 1, 2,
++                              0xffff, 0xffff, 0xffff, 0xffff, 0x555, 0x2aa, 0);
+     }
+     if (state->early_stack_ram) {
+         memory_region_init_ram(&state->early_ram, NULL,

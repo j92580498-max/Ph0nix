@@ -1,0 +1,121 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index 2182bb3..7a1cc6e 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -33,6 +33,10 @@ static const struct {
+     { "ITCM", 64 * KiB, 7 << 2 },
+ };
+ 
++static const hwaddr db2020_setup_probe_addresses[] = {
++    0x14000030, 0x14000034, 0x14000038, 0x1400003c, 0x14000040,
++};
++
+ struct DB2020K800iMachineState {
+     MachineState parent_obj;
+     MemoryRegion unmapped;
+@@ -44,6 +48,8 @@ struct DB2020K800iMachineState {
+     uint32_t probe_reg_initial;
+     uint32_t probe_reg_value;
+     uint32_t probe_write_value;
++    uint32_t probe_setup_values[ARRAY_SIZE(db2020_setup_probe_addresses)];
++    bool probe_setup_written[ARRAY_SIZE(db2020_setup_probe_addresses)];
+     uint16_t probe_halfword_initial;
+     uint16_t probe_halfword_value;
+     bool probe_reg_enabled;
+@@ -52,16 +58,39 @@ struct DB2020K800iMachineState {
+     bool probe_early_write;
+     bool probe_write_latch;
+     bool probe_write_valid;
++    bool probe_setup_latches;
+     bool early_stack_ram;
+     bool early_tcm;
+ };
+ 
++static int db2020_setup_probe_index(DB2020K800iMachineState *state,
++                                    hwaddr addr, unsigned size)
++{
++    if (state->probe_setup_latches && size == 4) {
++        for (unsigned index = 0;
++             index < ARRAY_SIZE(db2020_setup_probe_addresses); index++) {
++            if (addr == db2020_setup_probe_addresses[index]) {
++                return index;
++            }
++        }
++    }
++    return -1;
++}
++
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                                        uint64_t *value, unsigned size,
+                                        MemTxAttrs attrs)
+ {
+     DB2020K800iMachineState *state = opaque;
++    int setup_index = db2020_setup_probe_index(state, addr, size);
+ 
++    if (setup_index >= 0 && state->probe_setup_written[setup_index]) {
++        *value = state->probe_setup_values[setup_index];
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
+     if (state->probe_reg_enabled && addr == DB2020_PROBE_REG_ADDR && size == 4) {
+         *value = state->probe_reg_value;
+         qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+@@ -96,7 +125,16 @@ static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
+                                         MemTxAttrs attrs)
+ {
+     DB2020K800iMachineState *state = opaque;
++    int setup_index = db2020_setup_probe_index(state, addr, size);
+ 
++    if (setup_index >= 0) {
++        state->probe_setup_values[setup_index] = value;
++        state->probe_setup_written[setup_index] = true;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
+     if (state->probe_reg_latch && addr == DB2020_PROBE_REG_ADDR && size == 4) {
+         state->probe_reg_value = value;
+         qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+@@ -217,6 +255,18 @@ static void db2020_probe_reset(void *opaque)
+     state->probe_reg_value = state->probe_reg_initial;
+     state->probe_halfword_value = state->probe_halfword_initial;
+     state->probe_write_valid = false;
++    memset(state->probe_setup_written, 0, sizeof(state->probe_setup_written));
++}
++
++static bool db2020_get_probe_setup_latches(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_setup_latches;
++}
++
++static void db2020_set_probe_setup_latches(Object *obj, bool enable,
++                                           Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_setup_latches = enable;
+ }
+ 
+ static bool db2020_get_early_stack_ram(Object *obj, Error **errp)
+@@ -415,7 +465,7 @@ static void db2020_k800i_init(MachineState *machine)
+         db2020_tcm_init(state, ARM_CPU(cpu), system_memory);
+     }
+     if (state->probe_reg_latch || state->probe_halfword_enabled ||
+-        state->probe_write_latch) {
++        state->probe_write_latch || state->probe_setup_latches) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -466,6 +516,11 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_set_probe_write_latch);
+     object_class_property_set_description(oc, "probe-14000004-latch",
+                                           "Probe word latch at 0x14000004 after write of 0x8888");
++    object_class_property_add_bool(oc, "probe-setup-latches",
++                                   db2020_get_probe_setup_latches,
++                                   db2020_set_probe_setup_latches);
++    object_class_property_set_description(oc, "probe-setup-latches",
++                                          "Latch five 32-bit setup words at 0x14000030 through 0x14000040");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);

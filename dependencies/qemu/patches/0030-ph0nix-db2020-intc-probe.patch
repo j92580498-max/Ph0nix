@@ -1,0 +1,129 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -39,6 +39,10 @@
+ #define DB2020_PROBE_BANK_MAP_ADDR 0x14000028U
+ #define DB2020_PROBE_EMC_CONFIG_ADDR 0x14000030U
+ #define DB2020_PROBE_POWER_ADDR 0xf9050058U
++#define DB2020_PROBE_INTC_BASE 0xfb020100ULL
++#define DB2020_PROBE_INTC_STRIDE 0x100
++#define DB2020_PROBE_INTC_MIR 0x04
++#define DB2020_PROBE_INTC_CONTROL 0x18
+ #define DB2020_TCM_BASE_MASK 0xfffff000U
+ #define DB2020_TCM_ENABLE 1U
+ OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
+@@ -112,6 +116,8 @@
+     int64_t probe_pll_ready_ns;
+     unsigned probe_watchdog_step;
+     bool probe_watchdog_key;
++    uint32_t probe_intc_masks[3];
++    bool probe_intc;
+     bool probe_bank_map_enabled;
+     bool probe_emc_config_enabled;
+     bool probe_power_enabled;
+@@ -189,6 +195,39 @@
+     return NULL;
+ }
+ 
++static bool db2020_probe_intc_access(DB2020K800iMachineState *state,
++                                    hwaddr addr, uint64_t *value,
++                                    unsigned size, bool write)
++{
++    hwaddr offset = addr - DB2020_PROBE_INTC_BASE;
++    hwaddr bank = offset / DB2020_PROBE_INTC_STRIDE;
++
++    if (!state->probe_intc || size != 4 ||
++        bank >= ARRAY_SIZE(state->probe_intc_masks)) {
++        return false;
++    }
++    switch (offset % DB2020_PROBE_INTC_STRIDE) {
++    case DB2020_PROBE_INTC_MIR:
++        if (write) {
++            state->probe_intc_masks[bank] = *value;
++        } else {
++            *value = state->probe_intc_masks[bank];
++        }
++        break;
++    case DB2020_PROBE_INTC_CONTROL:
++        if (!write || (*value != 1 && *value != 2)) {
++            return false;
++        }
++        break;
++    default:
++        return false;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: INTC %s addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                                        uint64_t *value, unsigned size,
+                                        MemTxAttrs attrs)
+@@ -197,6 +236,9 @@
+     DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+     uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+ 
++    if (db2020_probe_intc_access(state, addr, value, size, false)) {
++        return MEMTX_OK;
++    }
+     if (syscon) {
+         *value = *syscon;
+         if (addr == DB2020_PROBE_PLL_ADDR && (*value & DB2020_PROBE_PLL_ENABLE) &&
+@@ -295,7 +337,8 @@
+     DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+     uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+ 
+-    if (db2020_probe_watchdog_write(state, addr, value, size)) {
++    if (db2020_probe_intc_access(state, addr, &value, size, true) ||
++        db2020_probe_watchdog_write(state, addr, value, size)) {
+         return MEMTX_OK;
+     }
+     if (syscon) {
+@@ -534,6 +577,7 @@
+     state->probe_pll_value = 0;
+     state->probe_pll_ready_ns = 0;
+     state->probe_watchdog_step = 0;
++    memset(state->probe_intc_masks, 0xff, sizeof(state->probe_intc_masks));
+     memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+     memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
+     if (state->probe_emc_config_enabled) {
+@@ -636,6 +680,16 @@
+ static void db2020_set_probe_watchdog_key(Object *obj, bool enable, Error **errp)
+ {
+     DB2020_K800I_MACHINE(obj)->probe_watchdog_key = enable;
++}
++
++static bool db2020_get_probe_intc(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_intc;
++}
++
++static void db2020_set_probe_intc(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_intc = enable;
+ }
+ 
+ static void db2020_set_probe_work_ram(Object *obj, bool enable, Error **errp)
+@@ -891,7 +945,8 @@
+         state->probe_write_latch || state->probe_setup_latches ||
+         state->probe_bank_latches || state->probe_bank_map_enabled ||
+         state->probe_power_enabled || state->probe_syscon ||
+-        state->probe_emc_config_enabled || state->probe_watchdog_key) {
++        state->probe_emc_config_enabled || state->probe_watchdog_key ||
++        state->probe_intc) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -980,6 +1035,10 @@
+                                    db2020_set_probe_watchdog_key);
+     object_class_property_set_description(oc, "probe-watchdog-key",
+                                           "Probe watchdog key writes without a timer (default off)");
++    object_class_property_add_bool(oc, "probe-intc", db2020_get_probe_intc,
++                                   db2020_set_probe_intc);
++    object_class_property_set_description(oc, "probe-intc",
++                                          "Probe three interrupt masks without IRQ delivery (default off)");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);

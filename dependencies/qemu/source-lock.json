@@ -609,6 +609,172 @@
         "hw/arm/db2010-midi-stream.c": "f0c202f84935186419686df5476622baf8d389a19ed413c7fce7575519a864ab",
         "hw/arm/db2010-midi-stream.h": "5d30166e969699fb5038c423e6aa0feca1808b6e7cfae300afdc145bfaadc6f3"
       }
+    },
+    {
+      "path": "patches/0013-ph0nix-db2020-k800i-trace.patch",
+      "sha256": "91b9e8bf3e1e4ce4f9095e94082e856f93dcb175bf2cc7932c2184a6e3389af0",
+      "files": {
+        "configs/devices/arm-softmmu/default.mak": "7c1ead02dc58c2942aec3750d6b0c1058888d321aa07e989526176e4a52abc9c",
+        "hw/arm/Kconfig": "67a772189a65b3d7cc46e7712dc4f680cb84a9f870cf521968d6bea17d25847c",
+        "hw/arm/db2020-k800i.c": "d80b08831e329093112c6c832916710395a3f8aa32b1bc063e57e9bf9780387d",
+        "hw/arm/meson.build": "291fca20382b7ec47fbaeea28e89e8a06d9028263b13f317a6bf177a953a6656"
+      }
+    },
+    {
+      "path": "patches/0014-ph0nix-db2020-early-stack-ram.patch",
+      "sha256": "93e4ea0ab10786b528764c1e5c9be797c4b49a1be1ffc63bd95c91d2a6186f6a",
+      "files": {
+        "hw/arm/db2020-k800i.c": "ba5c1b74ed24ae47e789484180f5d0f0ce920c6dc0f579e7ae94d1e3adbe938c"
+      }
+    },
+    {
+      "path": "patches/0015-ph0nix-db2020-early-tcm.patch",
+      "sha256": "15dc68da8471985916bbdf9fd792e45613e705813aff9cb83728f961752a9a1f",
+      "files": {
+        "hw/arm/db2020-k800i.c": "d90db6ba903fef153888a245d3be698ff5a5539bc4149f83d6b32e6e3ee92f22"
+      }
+    },
+    {
+      "path": "patches/0016-ph0nix-db2020-register-probe.patch",
+      "sha256": "a1ec0bb7d1666b70eacb494c64eb16ecc83937143c9e738536684021a0913c00",
+      "files": {
+        "hw/arm/db2020-k800i.c": "d44a6612986b18af119a73db37042b7802617268e65904cd423c34d1b0960b6d"
+      }
+    },
+    {
+      "path": "patches/0017-ph0nix-db2020-boot-rom.patch",
+      "sha256": "9285b063983429dad28a858c5935db4ecc496fd9611b80c16ac8a7e2dd8788c4",
+      "files": {
+        "hw/arm/db2020-k800i.c": "3a41b6f76ee3ab16a3fbf3e34789182cfb402e1a4703801ceec9193cbfa49f17"
+      }
+    },
+    {
+      "path": "patches/0018-ph0nix-db2020-early-write-probe.patch",
+      "sha256": "cabfba5fe50d3bae7dfcbe4ecc01e13eb3f5b7e47204460cbaedc58b6cab44c7",
+      "files": {
+        "hw/arm/db2020-k800i.c": "0393750995df7d8ea836ba25d1f62f6a440f9b7171c0f9a1f0c0f9af44ec987f"
+      }
+    },
+    {
+      "path": "patches/0019-ph0nix-db2020-halfword-probe.patch",
+      "sha256": "179931b9f421250f1ec5b8e0e4e9065e51aca6b7632d07d9ab1ff48efe17e59a",
+      "files": {
+        "hw/arm/db2020-k800i.c": "18fb44568865a7b162b53b035584fd6fec775c73851fee8312f96bb42864b4da"
+      }
+    },
+    {
+      "path": "patches/0020-ph0nix-db2020-word-latch-probe.patch",
+      "sha256": "3b6e3e2fff078c76fa41533091a1003480d48dfc22caf8726910f628eac05c10",
+      "files": {
+        "hw/arm/db2020-k800i.c": "bf0ef9dd3f065e04a38bab6467d832e6e26512e405b4d1c1a4a12be911e1d891"
+      }
+    },
+    {
+      "path": "patches/0021-ph0nix-db2020-control-latch-probe.patch",
+      "sha256": "5a2a01cfc07e8c67e1170b4db9851a79799f66a3e620bf37a49d138496d9662f",
+      "files": {
+        "hw/arm/db2020-k800i.c": "c9ea7401dd0324a1e90719609d2e6734062bdff9430b047e58fc3f12355798d9"
+      }
+    },
+    {
+      "path": "patches/0022-ph0nix-db2020-setup-latches.patch",
+      "sha256": "6ad90fecbcf0b32e21843a2b9059e2388dffb9cc5275fdc6684c5d8886139ab4",
+      "files": {
+        "hw/arm/db2020-k800i.c": "c148919a66caeba3300c0e6ef7801aeccfdbb4b7ee88ed9460ad2921d50aa9b5"
+      }
+    },
+    {
+      "path": "patches/0023-ph0nix-db2020-work-ram-and-bank-latches.patch",
+      "sha256": "1b1f06a6b24d15afe951c1b67fabea1acd837d1e32e138a43f97abc62be75dd8",
+      "files": {
+        "hw/arm/db2020-k800i.c": "5b081eecf67501137c405fe47256976634a091cc927569543eee93a1a1e4466f"
+      }
+    },
+    {
+      "path": "patches/0024-ph0nix-db2020-bank-map-power-probes.patch",
+      "sha256": "cdf5522c42abfd68eb16652fd94ba9ce2c7703727a54f0b2cdfa131a38a51180",
+      "files": {
+        "hw/arm/db2020-k800i.c": "83387462b3b098b0cf8255b296b5f215ef6afb15bc0d654cc735bd5b15c5882c"
+      }
+    },
+    {
+      "path": "patches/0025-ph0nix-db2020-probe-nor.patch",
+      "sha256": "68bcfc986d32c16e12b76aea02142854a36d9c16c0d345936b88cf80c572b0be",
+      "files": {
+        "hw/arm/Kconfig": "4a3d8238b1396ee90fef8f2112abe8882bd7b43c22e6c0d6448bc7a390d64e72",
+        "hw/arm/db2020-k800i.c": "287ee65dc34359cffed5f64d61744eb32ceb7ca5ed2afc7859f0c73a2c9f8ef7"
+      }
+    },
+    {
+      "path": "patches/0026-ph0nix-db2020-intel-nor-empty-cs.patch",
+      "sha256": "ccbdb4e2296ae466b031c2f3de6cca86c66a6e54a42d7c0225656e85ac318823",
+      "files": {
+        "hw/arm/Kconfig": "373212b1ee47706e5da0948c2e8fd9036c0a3590fcba32656722382770a9f220",
+        "hw/arm/db2020-k800i.c": "cf740dff19740dd76344870684874c4887094d23ea16e20db07e947ec9eda9f2"
+      }
+    },
+    {
+      "path": "patches/0027-ph0nix-db2020-syscon-pll-probe.patch",
+      "sha256": "2f07752cd693c03850d334ff107da9d9d3b02299e9c8d377e9f63ba84485a40e",
+      "files": {
+        "hw/arm/db2020-k800i.c": "5f10d7dd7cb74ceed53c80f106eff3476764a1a650c1a02a4a031173c8e25cde"
+      }
+    },
+    {
+      "path": "patches/0028-ph0nix-db2020-emc-config-probe.patch",
+      "sha256": "6516642abf75023c1bfc9b9b1e4093bc8b6b8d77a39525894016ca15edbeead1",
+      "files": {
+        "hw/arm/db2020-k800i.c": "ebcc1343eb708a779774ea7c6919ec4410b77437cd27dba0e0300e17e33e94ff"
+      }
+    },
+    {
+      "path": "patches/0029-ph0nix-db2020-main-syscon-watchdog.patch",
+      "sha256": "881b4943ad0cea71f57fb089a40a0141687092bfcd19ccb1e7410c6c15ae4e54",
+      "files": {
+        "hw/arm/db2020-k800i.c": "ed0bca791619870a0c3d71028edf3a60ffd4f97f8508a57711a7da2fe810756d"
+      }
+    },
+    {
+      "path": "patches/0030-ph0nix-db2020-intc-probe.patch",
+      "sha256": "185d43b37b77d57ec52cc05721215fc8daaaf854fef5e16ef57160aa63597cd3",
+      "files": {
+        "hw/arm/db2020-k800i.c": "f640b1843c260fc4df3f9b3b680e3521a25e1acdec1f72c4c2114dfc392fce73"
+      }
+    },
+    {
+      "path": "patches/0031-ph0nix-db2020-iram-probe.patch",
+      "sha256": "d4c80336dafe291f77a8950796c441fb3abf96b4eef4b7d0a02509072efcbf85",
+      "files": {
+        "hw/arm/db2020-k800i.c": "35ef6df89229963be4eccc51ae4fca62c4a14ebcbc0dfbf55a3a5f9e1c36f566"
+      }
+    },
+    {
+      "path": "patches/0032-ph0nix-db2020-intc-ilr.patch",
+      "sha256": "1f8cb8350542dd26e8632c15ba801bab56423c59895c8297b9d68f4f573e177e",
+      "files": {
+        "hw/arm/db2020-k800i.c": "502c7a80f39c892faa685bf63695a163eaeeb4e089e658e611cdaaa18f0b1fb5"
+      }
+    },
+    {
+      "path": "patches/0033-ph0nix-db2020-dma-init-probe.patch",
+      "sha256": "91a93c74eb68c8f3596d83f2e0a121009264fd2dc230a9c830524c095dece167",
+      "files": {
+        "hw/arm/db2020-k800i.c": "c7ac3d22000a88fc1044e8b08818501a234329138aefd2df513fa31be86f6fe6"
+      }
+    },
+    {
+      "path": "patches/0034-ph0nix-db2020-boot-peripherals.patch",
+      "sha256": "dff1c0cdb8741be766b946c375c70d64d531f974dfd64315dfc598645ab74b8a",
+      "files": {
+        "hw/arm/db2010-hash.c": "6038921ad860fd49008aa946f72cad96bf7190cb94f605200a9c0412adff1fd2",
+        "hw/arm/db2010-hash.h": "23a65780eb9ecbf3db8384d3acff88ec49069f06105b5fd1b974ede2be90c5da",
+        "hw/arm/db2020-k800i.c": "54f6ce1d3bc70da58e85c1fd66aeb2c50c16d0948591b9e810c0aea26e105b4b",
+        "hw/arm/meson.build": "069c2d19aa7b96d692a922a7058c4605de6e4abba1d74c0d212ebc1043fc6e2c",
+        "hw/block/pflash_cfi01.c": "6acb72905e3ca0007fec48df9b1e96851f76c77bc6c65e1160abfa05173086ea",
+        "include/hw/block/flash.h": "fd5362775bff75f5570d54954577a66a83854d5ac70f19d5ae493fbbaf583b53",
+        "target/arm/cpu.h": "6da8456240b0e474d510525c9a7d29b733826ae3c0c78eac38f380c9b521d1a1",
+        "target/arm/tcg/op_helper.c": "332c25c5b8bc1f0f86c0329cf29b7da49ee5d57bf1ac0d8b88c5a04e7b728b68"
+      }
     }
   ],
   "original_fork_commit": "0e1b026cf74a271e04fecc8922998885e6c9181c"

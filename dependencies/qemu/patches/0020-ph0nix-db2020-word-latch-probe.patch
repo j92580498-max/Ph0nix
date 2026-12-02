@@ -1,0 +1,104 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index ed920a7..5b5c867 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -42,11 +42,14 @@ struct DB2020K800iMachineState {
+     uint32_t tcm_config[ARRAY_SIZE(db2020_tcm_banks)];
+     uint64_t ram_base;
+     uint32_t probe_reg_value;
++    uint32_t probe_write_value;
+     uint16_t probe_halfword_initial;
+     uint16_t probe_halfword_value;
+     bool probe_reg_enabled;
+     bool probe_halfword_enabled;
+     bool probe_early_write;
++    bool probe_write_latch;
++    bool probe_write_valid;
+     bool early_stack_ram;
+     bool early_tcm;
+ };
+@@ -64,6 +67,14 @@ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                       size, state->probe_reg_value);
+         return MEMTX_OK;
+     }
++    if (state->probe_write_latch && state->probe_write_valid &&
++        addr == DB2020_PROBE_WRITE_ADDR && size == 4) {
++        *value = state->probe_write_value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
+     if (state->probe_halfword_enabled && addr == DB2020_PROBE_HALFWORD_ADDR &&
+         size == 2) {
+         *value = state->probe_halfword_value;
+@@ -84,6 +95,15 @@ static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
+ {
+     DB2020K800iMachineState *state = opaque;
+ 
++    if (state->probe_write_latch && addr == DB2020_PROBE_WRITE_ADDR &&
++        size == 4 && (state->probe_write_valid || value == DB2020_PROBE_WRITE_VALUE)) {
++        state->probe_write_value = value;
++        state->probe_write_valid = true;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
+     if (state->probe_early_write && addr == DB2020_PROBE_WRITE_ADDR &&
+         size == 4 && value == DB2020_PROBE_WRITE_VALUE) {
+         qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+@@ -170,11 +190,12 @@ static void db2020_set_probe_halfword(Object *obj, Visitor *visitor,
+     }
+ }
+ 
+-static void db2020_probe_halfword_reset(void *opaque)
++static void db2020_probe_reset(void *opaque)
+ {
+     DB2020K800iMachineState *state = opaque;
+ 
+     state->probe_halfword_value = state->probe_halfword_initial;
++    state->probe_write_valid = false;
+ }
+ 
+ static bool db2020_get_early_stack_ram(Object *obj, Error **errp)
+@@ -192,6 +213,16 @@ static void db2020_set_probe_early_write(Object *obj, bool enable, Error **errp)
+     DB2020_K800I_MACHINE(obj)->probe_early_write = enable;
+ }
+ 
++static bool db2020_get_probe_write_latch(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_write_latch;
++}
++
++static void db2020_set_probe_write_latch(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_write_latch = enable;
++}
++
+ static void db2020_set_early_stack_ram(Object *obj, bool enable, Error **errp)
+ {
+     DB2020_K800I_MACHINE(obj)->early_stack_ram = enable;
+@@ -358,8 +389,8 @@ static void db2020_k800i_init(MachineState *machine)
+     if (state->early_tcm) {
+         db2020_tcm_init(state, ARM_CPU(cpu), system_memory);
+     }
+-    if (state->probe_halfword_enabled) {
+-        qemu_register_reset(db2020_probe_halfword_reset, state);
++    if (state->probe_halfword_enabled || state->probe_write_latch) {
++        qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+ 
+@@ -399,6 +430,11 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_set_probe_early_write);
+     object_class_property_set_description(oc, "probe-early-write",
+                                           "Accept 32-bit write of 0x8888 at 0x14000004 (default off)");
++    object_class_property_add_bool(oc, "probe-14000004-latch",
++                                   db2020_get_probe_write_latch,
++                                   db2020_set_probe_write_latch);
++    object_class_property_set_description(oc, "probe-14000004-latch",
++                                          "Probe word latch at 0x14000004 after write of 0x8888");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);

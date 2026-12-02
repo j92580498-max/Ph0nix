@@ -1,0 +1,172 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -8,6 +8,7 @@
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
++#include "qemu/timer.h"
+ #include "qemu/units.h"
+ #include "system/address-spaces.h"
+ #include "system/block-backend-global-state.h"
+@@ -30,6 +31,10 @@
+ #define DB2020_PROBE_WRITE_ADDR 0x14000004U
+ #define DB2020_PROBE_WRITE_VALUE 0x8888U
+ #define DB2020_PROBE_HALFWORD_ADDR 0xf9090052U
++#define DB2020_PROBE_PLL_ADDR 0xf9090080U
++#define DB2020_PROBE_PLL_ENABLE BIT(4)
++#define DB2020_PROBE_PLL_LOCK BIT(0)
++#define DB2020_PROBE_PLL_DELAY_NS (150 * SCALE_US)
+ #define DB2020_PROBE_BANK_MAP_ADDR 0x14000028U
+ #define DB2020_PROBE_POWER_ADDR 0xf9050058U
+ #define DB2020_TCM_BASE_MASK 0xfffff000U
+@@ -54,6 +59,11 @@ static const hwaddr db2020_bank_probe_addresses[] = {
+     0x14000018, 0x1400001c, 0x14000020, 0x14000024,
+ };
+ 
++static const hwaddr db2020_syscon_probe_addresses[] = {
++    0xf9090010, 0xf9090012, 0xf9090014, 0xf9090016, 0xf9090018, 0xf909001a,
++    0xf909001c, 0xf9090050, 0xf9090054,
++};
++
+ typedef struct DB2020ProbeWord {
+     uint32_t value;
+     bool written;
+@@ -79,6 +89,9 @@ struct DB2020K800iMachineState {
+     uint16_t probe_halfword_value;
+     uint16_t probe_power_initial;
+     uint16_t probe_power_value;
++    uint16_t probe_syscon_values[ARRAY_SIZE(db2020_syscon_probe_addresses)];
++    uint16_t probe_pll_value;
++    int64_t probe_pll_ready_ns;
+     bool probe_bank_map_enabled;
+     bool probe_power_enabled;
+     bool probe_reg_enabled;
+@@ -92,6 +105,7 @@ struct DB2020K800iMachineState {
+     bool probe_work_ram_enabled;
+     bool probe_empty_cs;
+     bool probe_nor_cfi01;
++    bool probe_syscon;
+     bool early_stack_ram;
+     bool early_tcm;
+ };
+@@ -128,13 +142,46 @@ static bool db2020_empty_cs(const DB2020K800iMachineState *state, hwaddr addr,
+            addr <= DB2020_PROBE_EMPTY_CS_END - size;
+ }
+ 
++static uint16_t *db2020_probe_syscon_reg(DB2020K800iMachineState *state,
++                                        hwaddr addr, unsigned size)
++{
++    if (!state->probe_syscon || size != 2) {
++        return NULL;
++    }
++    if (addr == DB2020_PROBE_HALFWORD_ADDR) {
++        return &state->probe_halfword_value;
++    }
++    if (addr == DB2020_PROBE_PLL_ADDR) {
++        return &state->probe_pll_value;
++    }
++    for (unsigned index = 0; index < ARRAY_SIZE(db2020_syscon_probe_addresses);
++         index++) {
++        if (addr == db2020_syscon_probe_addresses[index]) {
++            return &state->probe_syscon_values[index];
++        }
++    }
++    return NULL;
++}
++
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                                        uint64_t *value, unsigned size,
+                                        MemTxAttrs attrs)
+ {
+     DB2020K800iMachineState *state = opaque;
+     DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
++    uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+ 
++    if (syscon) {
++        *value = *syscon;
++        if (addr == DB2020_PROBE_PLL_ADDR && (*value & DB2020_PROBE_PLL_ENABLE) &&
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= state->probe_pll_ready_ns) {
++            *value |= DB2020_PROBE_PLL_LOCK;
++        }
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: SYSCON read addr=0x%08" PRIx64
++                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
+     if (word && word->written) {
+         *value = word->value;
+         qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+@@ -194,7 +241,24 @@ static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
+ {
+     DB2020K800iMachineState *state = opaque;
+     DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+-
++    uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
++
++    if (syscon) {
++        if (addr == DB2020_PROBE_PLL_ADDR) {
++            value &= ~DB2020_PROBE_PLL_LOCK;
++            if (!(value & DB2020_PROBE_PLL_ENABLE)) {
++                state->probe_pll_ready_ns = 0;
++            } else if (!(*syscon & DB2020_PROBE_PLL_ENABLE)) {
++                state->probe_pll_ready_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                                           DB2020_PROBE_PLL_DELAY_NS;
++            }
++        }
++        *syscon = value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: SYSCON write addr=0x%08" PRIx64
++                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
++                      size, value);
++        return MEMTX_OK;
++    }
+     if (word) {
+         word->value = value;
+         word->written = true;
+@@ -390,6 +454,9 @@ static void db2020_probe_reset(void *opaque)
+     state->probe_bank_map_value = state->probe_bank_map_initial;
+     state->probe_power_value = state->probe_power_initial;
+     state->probe_write_valid = false;
++    state->probe_pll_value = 0;
++    state->probe_pll_ready_ns = 0;
++    memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+     memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
+     memset(state->probe_bank_words, 0, sizeof(state->probe_bank_words));
+ }
+@@ -446,6 +513,16 @@ static void db2020_set_probe_nor_cfi01(Object *obj, bool enable, Error **errp)
+     DB2020_K800I_MACHINE(obj)->probe_nor_cfi01 = enable;
+ }
+ 
++static bool db2020_get_probe_syscon(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_syscon;
++}
++
++static void db2020_set_probe_syscon(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_syscon = enable;
++}
++
+ static void db2020_set_probe_work_ram(Object *obj, bool enable, Error **errp)
+ {
+     DB2020_K800I_MACHINE(obj)->probe_work_ram_enabled = enable;
+@@ -689,7 +766,7 @@ static void db2020_k800i_init(MachineState *machine)
+     if (state->probe_reg_latch || state->probe_halfword_enabled ||
+         state->probe_write_latch || state->probe_setup_latches ||
+         state->probe_bank_latches || state->probe_bank_map_enabled ||
+-        state->probe_power_enabled) {
++        state->probe_power_enabled || state->probe_syscon) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -765,6 +842,10 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_set_probe_nor_cfi01);
+     object_class_property_set_description(oc, "probe-nor-cfi01",
+                                           "Use Intel-style CFI for the read-only probe NOR (default off)");
++    object_class_property_add_bool(oc, "probe-syscon", db2020_get_probe_syscon,
++                                   db2020_set_probe_syscon);
++    object_class_property_set_description(oc, "probe-syscon",
++                                          "Probe early SYSCON registers and PLL lock (default off)");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);

@@ -1,0 +1,172 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index 3c680ce..9bdeb34 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -4,22 +4,38 @@
+ #include "qapi/visitor.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
++#include "qemu/main-loop.h"
+ #include "qemu/units.h"
+ #include "system/address-spaces.h"
+-#include "target/arm/cpu-qom.h"
++#include "system/reset.h"
++#include "target/arm/cpregs.h"
+ 
+ #define TYPE_DB2020_K800I_MACHINE MACHINE_TYPE_NAME("db2020-k800i")
+ #define DB2020_ADDRESS_SPACE_SIZE (1ULL << 32)
+ #define DB2020_EARLY_RAM_BASE 0xf3000000ULL
+ #define DB2020_EARLY_RAM_SIZE (4 * KiB)
++#define DB2020_TCM_BASE_MASK 0xfffff000U
++#define DB2020_TCM_ENABLE 1U
+ OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
+ 
++static const struct {
++    const char *name;
++    unsigned size;
++    uint32_t size_bits;
++} db2020_tcm_banks[] = {
++    { "DTCM", 16 * KiB, 5 << 2 },
++    { "ITCM", 64 * KiB, 7 << 2 },
++};
++
+ struct DB2020K800iMachineState {
+     MachineState parent_obj;
+     MemoryRegion unmapped;
+     MemoryRegion early_ram;
++    MemoryRegion tcm[ARRAY_SIZE(db2020_tcm_banks)];
++    uint32_t tcm_config[ARRAY_SIZE(db2020_tcm_banks)];
+     uint64_t ram_base;
+     bool early_stack_ram;
++    bool early_tcm;
+ };
+ 
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+@@ -74,10 +90,99 @@ static void db2020_set_early_stack_ram(Object *obj, bool enable, Error **errp)
+     DB2020_K800I_MACHINE(obj)->early_stack_ram = enable;
+ }
+ 
++static bool db2020_get_early_tcm(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->early_tcm;
++}
++
++static void db2020_set_early_tcm(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->early_tcm = enable;
++}
++
++static uint64_t db2020_tcm_read(CPUARMState *env, const ARMCPRegInfo *reg)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(current_machine);
++
++    return state->tcm_config[reg->opc2] | db2020_tcm_banks[reg->opc2].size_bits;
++}
++
++static void db2020_tcm_write(CPUARMState *env, const ARMCPRegInfo *reg,
++                            uint64_t value)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(current_machine);
++    unsigned bank = reg->opc2;
++    unsigned other = bank ^ 1;
++    unsigned size = db2020_tcm_banks[bank].size;
++    uint32_t base = value & DB2020_TCM_BASE_MASK;
++    uint32_t other_base = state->tcm_config[other] & DB2020_TCM_BASE_MASK;
++    bool enabled = value & DB2020_TCM_ENABLE;
++
++    if (enabled && (base % size ||
++        ((state->tcm_config[other] & DB2020_TCM_ENABLE) &&
++         base < (uint64_t)other_base + db2020_tcm_banks[other].size &&
++         other_base < (uint64_t)base + size))) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "db2020-k800i: invalid %s mapping at 0x%08" PRIx32 "\n",
++                      db2020_tcm_banks[bank].name, base);
++        return;
++    }
++
++    BQL_LOCK_GUARD();
++    memory_region_transaction_begin();
++    memory_region_set_address(&state->tcm[bank], base);
++    memory_region_set_enabled(&state->tcm[bank], enabled);
++    memory_region_transaction_commit();
++    state->tcm_config[bank] = base | enabled;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: %s base=0x%08" PRIx32
++                  " size=0x%x enabled=%u\n", db2020_tcm_banks[bank].name,
++                  base, size, enabled);
++}
++
++static void db2020_tcm_reset(void *opaque)
++{
++    DB2020K800iMachineState *state = opaque;
++
++    for (unsigned bank = 0; bank < ARRAY_SIZE(db2020_tcm_banks); bank++) {
++        state->tcm_config[bank] = 0;
++        memory_region_set_enabled(&state->tcm[bank], false);
++    }
++}
++
++static void db2020_tcm_init(DB2020K800iMachineState *state, ARMCPU *cpu,
++                            MemoryRegion *system_memory)
++{
++    const ARMCPRegInfo status = {
++        .name = "DB2020_TCMTR", .cp = 15, .crn = 0, .crm = 0, .opc2 = 2,
++        .access = PL1_R, .type = ARM_CP_OVERRIDE | ARM_CP_CONST,
++        .resetvalue = 0x10001,
++    };
++
++    define_one_arm_cp_reg(cpu, &status);
++    for (unsigned bank = 0; bank < ARRAY_SIZE(db2020_tcm_banks); bank++) {
++        const ARMCPRegInfo reg = {
++            .name = db2020_tcm_banks[bank].name, .cp = 15, .crn = 9,
++            .crm = 1, .opc2 = bank, .access = PL1_RW,
++            .type = ARM_CP_IO | ARM_CP_NO_RAW,
++            .readfn = db2020_tcm_read, .writefn = db2020_tcm_write,
++        };
++
++        memory_region_init_ram(&state->tcm[bank], NULL,
++                               bank ? "db2020-k800i.itcm" : "db2020-k800i.dtcm",
++                               db2020_tcm_banks[bank].size, &error_fatal);
++        memory_region_set_enabled(&state->tcm[bank], false);
++        memory_region_add_subregion_overlap(system_memory, 0,
++                                            &state->tcm[bank], 1);
++        define_one_arm_cp_reg(cpu, &reg);
++    }
++    qemu_register_reset(db2020_tcm_reset, state);
++}
++
+ static void db2020_k800i_init(MachineState *machine)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(machine);
+     MemoryRegion *system_memory = get_system_memory();
++    CPUState *cpu;
+ 
+     if (!machine->ram || state->ram_base >= DB2020_ADDRESS_SPACE_SIZE ||
+         machine->ram_size > DB2020_ADDRESS_SPACE_SIZE - state->ram_base) {
+@@ -104,7 +209,15 @@ static void db2020_k800i_init(MachineState *machine)
+                                     &state->early_ram);
+     }
+ 
+-    cpu_create(machine->cpu_type);
++    if (state->early_tcm && !g_str_equal(machine->cpu_type,
++                                         ARM_CPU_TYPE_NAME("arm926"))) {
++        error_report("db2020-k800i: early-tcm requires an ARM926 CPU");
++        exit(EXIT_FAILURE);
++    }
++    cpu = cpu_create(machine->cpu_type);
++    if (state->early_tcm) {
++        db2020_tcm_init(state, ARM_CPU(cpu), system_memory);
++    }
+ }
+ 
+ static void db2020_k800i_class_init(MachineClass *mc)
+@@ -129,6 +242,10 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_set_early_stack_ram);
+     object_class_property_set_description(oc, "early-stack-ram",
+                                           "Probe RAM at 0xf3000000 (default off)");
++    object_class_property_add_bool(oc, "early-tcm",
++                                   db2020_get_early_tcm, db2020_set_early_tcm);
++    object_class_property_set_description(oc, "early-tcm",
++                                          "Probe ARM926 TCM (default off)");
+ }
+ 
+ DEFINE_MACHINE_EXTENDED("db2020-k800i", MACHINE, DB2020K800iMachineState,

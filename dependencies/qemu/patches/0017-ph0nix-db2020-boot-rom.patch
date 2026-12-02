@@ -1,0 +1,69 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index cd48d4e..406adba 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -1,7 +1,9 @@
+ #include "qemu/osdep.h"
+ #include "hw/arm/machines-qom.h"
++#include "hw/core/loader.h"
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
++#include "qemu/datadir.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
+@@ -31,6 +33,7 @@ static const struct {
+ struct DB2020K800iMachineState {
+     MachineState parent_obj;
+     MemoryRegion unmapped;
++    MemoryRegion boot_rom;
+     MemoryRegion early_ram;
+     MemoryRegion tcm[ARRAY_SIZE(db2020_tcm_banks)];
+     uint32_t tcm_config[ARRAY_SIZE(db2020_tcm_banks)];
+@@ -210,6 +213,36 @@ static void db2020_tcm_init(DB2020K800iMachineState *state, ARMCPU *cpu,
+     qemu_register_reset(db2020_tcm_reset, state);
+ }
+ 
++static void db2020_boot_rom_init(DB2020K800iMachineState *state,
++                                 MemoryRegion *system_memory)
++{
++    MachineState *machine = MACHINE(state);
++    g_autofree char *path = qemu_find_file(QEMU_FILE_TYPE_BIOS, machine->firmware);
++    int64_t size;
++
++    if (!path) {
++        error_report("db2020-k800i: cannot find Boot ROM '%s'", machine->firmware);
++        exit(EXIT_FAILURE);
++    }
++    size = get_image_size(path, &error_fatal);
++    if (size < 4 || size % 4 || size > DB2020_EARLY_RAM_BASE) {
++        error_report("db2020-k800i: invalid raw Boot ROM size: %" PRId64, size);
++        exit(EXIT_FAILURE);
++    }
++    if (state->ram_base < size) {
++        error_report("db2020-k800i: Boot ROM overlaps probe RAM");
++        exit(EXIT_FAILURE);
++    }
++
++    memory_region_init_rom(&state->boot_rom, NULL,
++                           "db2020-k800i.boot-rom", size, &error_fatal);
++    memory_region_add_subregion(system_memory, 0, &state->boot_rom);
++    if (load_image_mr(path, &state->boot_rom) != size) {
++        error_report("db2020-k800i: cannot load Boot ROM '%s'", path);
++        exit(EXIT_FAILURE);
++    }
++}
++
+ static void db2020_k800i_init(MachineState *machine)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(machine);
+@@ -233,6 +266,9 @@ static void db2020_k800i_init(MachineState *machine)
+                           DB2020_ADDRESS_SPACE_SIZE);
+     memory_region_add_subregion_overlap(system_memory, 0, &state->unmapped, -1);
+     memory_region_add_subregion(system_memory, state->ram_base, machine->ram);
++    if (machine->firmware) {
++        db2020_boot_rom_init(state, system_memory);
++    }
+     if (state->early_stack_ram) {
+         memory_region_init_ram(&state->early_ram, NULL,
+                                "db2020-k800i.early-ram", DB2020_EARLY_RAM_SIZE,

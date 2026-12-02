@@ -1,0 +1,148 @@
+diff --git a/configs/devices/arm-softmmu/default.mak b/configs/devices/arm-softmmu/default.mak
+index bf63ae6..a16916b 100644
+--- a/configs/devices/arm-softmmu/default.mak
++++ b/configs/devices/arm-softmmu/default.mak
+@@ -1,6 +1,7 @@
+ # Default configuration for arm-softmmu
+ 
+ CONFIG_DB2010=y
++CONFIG_DB2020_K800I=y
+ 
+ # Uncomment the following lines to disable these optional devices:
+ # CONFIG_I2C_DEVICES=n
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index e9198d3..7ad89c8 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -2,6 +2,11 @@ config DB2010
+     bool
+     depends on ARM && TCG
+ 
++config DB2020_K800I
++    bool
++    depends on ARM && TCG
++    select GENERIC_LOADER
++
+ config ARM_VIRT
+     bool
+     default y
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+new file mode 100644
+index 0000000..ba1a33b
+--- /dev/null
++++ b/hw/arm/db2020-k800i.c
+@@ -0,0 +1,103 @@
++#include "qemu/osdep.h"
++#include "hw/arm/machines-qom.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/units.h"
++#include "system/address-spaces.h"
++#include "target/arm/cpu-qom.h"
++
++#define TYPE_DB2020_K800I_MACHINE MACHINE_TYPE_NAME("db2020-k800i")
++#define DB2020_ADDRESS_SPACE_SIZE (1ULL << 32)
++OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
++
++struct DB2020K800iMachineState {
++    MachineState parent_obj;
++    MemoryRegion unmapped;
++    uint64_t ram_base;
++};
++
++static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
++                                       uint64_t *value, unsigned size,
++                                       MemTxAttrs attrs)
++{
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped read addr=0x%08" PRIx64
++                  " size=%u\n", (uint64_t)addr, size);
++    *value = 0;
++    return MEMTX_DECODE_ERROR;
++}
++
++static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
++                                        uint64_t value, unsigned size,
++                                        MemTxAttrs attrs)
++{
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped write addr=0x%08" PRIx64
++                  " size=%u value=0x%" PRIx64 "\n", (uint64_t)addr, size,
++                  value);
++    return MEMTX_DECODE_ERROR;
++}
++
++static const MemoryRegionOps db2020_unmapped_ops = {
++    .read_with_attrs = db2020_unmapped_read,
++    .write_with_attrs = db2020_unmapped_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++};
++
++static void db2020_get_ram_base(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint64_t base = DB2020_K800I_MACHINE(obj)->ram_base;
++
++    visit_type_uint64(visitor, name, &base, errp);
++}
++
++static void db2020_set_ram_base(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint64(visitor, name, &DB2020_K800I_MACHINE(obj)->ram_base, errp);
++}
++
++static void db2020_k800i_init(MachineState *machine)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(machine);
++    MemoryRegion *system_memory = get_system_memory();
++
++    if (!machine->ram || state->ram_base >= DB2020_ADDRESS_SPACE_SIZE ||
++        machine->ram_size > DB2020_ADDRESS_SPACE_SIZE - state->ram_base) {
++        error_report("db2020-k800i: RAM must fit within the 32-bit address space");
++        exit(EXIT_FAILURE);
++    }
++
++    memory_region_init_io(&state->unmapped, OBJECT(machine),
++                          &db2020_unmapped_ops, NULL, "db2020-k800i.unmapped",
++                          DB2020_ADDRESS_SPACE_SIZE);
++    memory_region_add_subregion_overlap(system_memory, 0, &state->unmapped, -1);
++    memory_region_add_subregion(system_memory, state->ram_base, machine->ram);
++
++    cpu_create(machine->cpu_type);
++}
++
++static void db2020_k800i_class_init(MachineClass *mc)
++{
++    ObjectClass *oc = OBJECT_CLASS(mc);
++
++    mc->desc = "Sony Ericsson K800i (experimental DB2020 trace board)";
++    mc->init = db2020_k800i_init;
++    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm926");
++    mc->max_cpus = 1;
++    mc->default_ram_size = 16 * MiB;
++    mc->default_ram_id = "db2020-k800i.ram";
++    mc->no_floppy = true;
++    mc->no_cdrom = true;
++    mc->no_parallel = true;
++    object_class_property_add(oc, "ram-base", "uint64", db2020_get_ram_base,
++                              db2020_set_ram_base, NULL, NULL);
++    object_class_property_set_description(oc, "ram-base",
++                                          "Probe RAM base address (default 0)");
++}
++
++DEFINE_MACHINE_EXTENDED("db2020-k800i", MACHINE, DB2020K800iMachineState,
++                        db2020_k800i_class_init, false, arm_machine_interfaces)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 7bf1653..b421d79 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -1,4 +1,6 @@
+ arm_common_ss = ss.source_set()
++arm_common_ss.add(when: 'CONFIG_DB2020_K800I',
++                  if_true: files('db2020-k800i.c'))
+ subdir('db2010-faad2')
+ subdir('db2010-opencore-amrnb')
+ # Scalar Layer III history must continue identically across host architectures.

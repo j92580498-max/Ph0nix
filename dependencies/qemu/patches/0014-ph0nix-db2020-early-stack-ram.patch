@@ -1,0 +1,75 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -10,12 +10,16 @@
+ 
+ #define TYPE_DB2020_K800I_MACHINE MACHINE_TYPE_NAME("db2020-k800i")
+ #define DB2020_ADDRESS_SPACE_SIZE (1ULL << 32)
++#define DB2020_EARLY_RAM_BASE 0xf3000000ULL
++#define DB2020_EARLY_RAM_SIZE (4 * KiB)
+ OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
+ 
+ struct DB2020K800iMachineState {
+     MachineState parent_obj;
+     MemoryRegion unmapped;
++    MemoryRegion early_ram;
+     uint64_t ram_base;
++    bool early_stack_ram;
+ };
+ 
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+@@ -60,6 +64,16 @@
+     visit_type_uint64(visitor, name, &DB2020_K800I_MACHINE(obj)->ram_base, errp);
+ }
+ 
++static bool db2020_get_early_stack_ram(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->early_stack_ram;
++}
++
++static void db2020_set_early_stack_ram(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->early_stack_ram = enable;
++}
++
+ static void db2020_k800i_init(MachineState *machine)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(machine);
+@@ -70,12 +84,25 @@
+         error_report("db2020-k800i: RAM must fit within the 32-bit address space");
+         exit(EXIT_FAILURE);
+     }
++    if (state->early_stack_ram &&
++        state->ram_base < DB2020_EARLY_RAM_BASE + DB2020_EARLY_RAM_SIZE &&
++        state->ram_base + machine->ram_size > DB2020_EARLY_RAM_BASE) {
++        error_report("db2020-k800i: probe RAM overlaps early stack RAM");
++        exit(EXIT_FAILURE);
++    }
+ 
+     memory_region_init_io(&state->unmapped, OBJECT(machine),
+                           &db2020_unmapped_ops, NULL, "db2020-k800i.unmapped",
+                           DB2020_ADDRESS_SPACE_SIZE);
+     memory_region_add_subregion_overlap(system_memory, 0, &state->unmapped, -1);
+     memory_region_add_subregion(system_memory, state->ram_base, machine->ram);
++    if (state->early_stack_ram) {
++        memory_region_init_ram(&state->early_ram, NULL,
++                               "db2020-k800i.early-ram", DB2020_EARLY_RAM_SIZE,
++                               &error_fatal);
++        memory_region_add_subregion(system_memory, DB2020_EARLY_RAM_BASE,
++                                    &state->early_ram);
++    }
+ 
+     cpu_create(machine->cpu_type);
+ }
+@@ -97,6 +124,11 @@
+                               db2020_set_ram_base, NULL, NULL);
+     object_class_property_set_description(oc, "ram-base",
+                                           "Probe RAM base address (default 0)");
++    object_class_property_add_bool(oc, "early-stack-ram",
++                                   db2020_get_early_stack_ram,
++                                   db2020_set_early_stack_ram);
++    object_class_property_set_description(oc, "early-stack-ram",
++                                          "Probe RAM at 0xf3000000 (default off)");
+ }
+ 
+ DEFINE_MACHINE_EXTENDED("db2020-k800i", MACHINE, DB2020K800iMachineState,

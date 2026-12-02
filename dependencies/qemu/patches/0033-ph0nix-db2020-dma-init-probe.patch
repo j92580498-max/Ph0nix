@@ -1,0 +1,138 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -47,6 +47,7 @@
+ #define DB2020_PROBE_INTC_ILR_BASE 0x1c
+ #define DB2020_PROBE_INTC_BANKS 3
+ #define DB2020_PROBE_INTC_LINES 32
++#define DB2020_PROBE_DMA_BASE 0xf2000000ULL
+ #define DB2020_TCM_BASE_MASK 0xfffff000U
+ #define DB2020_TCM_ENABLE 1U
+ OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
+@@ -124,6 +125,9 @@
+     uint32_t probe_intc_masks[DB2020_PROBE_INTC_BANKS];
+     uint32_t probe_intc_ilr[DB2020_PROBE_INTC_BANKS][DB2020_PROBE_INTC_LINES];
+     bool probe_intc;
++    uint32_t probe_dma_config;
++    uint32_t probe_dma_sync;
++    bool probe_dma_init;
+     bool probe_bank_map_enabled;
+     bool probe_emc_config_enabled;
+     bool probe_power_enabled;
+@@ -246,6 +250,51 @@
+     return true;
+ }
+ 
++static bool db2020_probe_dma_access(DB2020K800iMachineState *state,
++                                   hwaddr addr, uint64_t *value,
++                                   unsigned size, bool write)
++{
++    uint32_t *latch;
++    uint32_t mask;
++
++    if (!state->probe_dma_init || size != 4) {
++        return false;
++    }
++    switch (addr - DB2020_PROBE_DMA_BASE) {
++    case 0x08:
++    case 0x10:
++        if (!write || *value > 0xff) {
++            return false;
++        }
++        latch = NULL;
++        break;
++    case 0x30:
++        latch = &state->probe_dma_config;
++        mask = 1;
++        break;
++    case 0x34:
++        latch = &state->probe_dma_sync;
++        mask = 0xffff;
++        break;
++    default:
++        return false;
++    }
++    if (latch) {
++        if (write) {
++            if (*value & ~((uint64_t)mask)) {
++                return false;
++            }
++            *latch = *value;
++        } else {
++            *value = *latch;
++        }
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: DMA init %s addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                                        uint64_t *value, unsigned size,
+                                        MemTxAttrs attrs)
+@@ -254,7 +303,8 @@
+     DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+     uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+ 
+-    if (db2020_probe_intc_access(state, addr, value, size, false)) {
++    if (db2020_probe_intc_access(state, addr, value, size, false) ||
++        db2020_probe_dma_access(state, addr, value, size, false)) {
+         return MEMTX_OK;
+     }
+     if (syscon) {
+@@ -356,6 +406,7 @@
+     uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+ 
+     if (db2020_probe_intc_access(state, addr, &value, size, true) ||
++        db2020_probe_dma_access(state, addr, &value, size, true) ||
+         db2020_probe_watchdog_write(state, addr, value, size)) {
+         return MEMTX_OK;
+     }
+@@ -597,6 +648,8 @@
+     state->probe_watchdog_step = 0;
+     memset(state->probe_intc_masks, 0xff, sizeof(state->probe_intc_masks));
+     memset(state->probe_intc_ilr, 0, sizeof(state->probe_intc_ilr));
++    state->probe_dma_config = 0;
++    state->probe_dma_sync = 0;
+     memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+     memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
+     if (state->probe_emc_config_enabled) {
+@@ -688,6 +741,16 @@
+ static void db2020_set_probe_intc(Object *obj, bool enable, Error **errp)
+ {
+     DB2020_K800I_MACHINE(obj)->probe_intc = enable;
++}
++
++static bool db2020_get_probe_dma_init(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_dma_init;
++}
++
++static void db2020_set_probe_dma_init(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_dma_init = enable;
+ }
+ 
+ static bool db2020_get_probe_iram(Object *obj, Error **errp)
+@@ -959,7 +1022,7 @@
+         state->probe_bank_latches || state->probe_bank_map_enabled ||
+         state->probe_power_enabled || state->probe_syscon ||
+         state->probe_emc_config_enabled || state->probe_watchdog_key ||
+-        state->probe_intc) {
++        state->probe_intc || state->probe_dma_init) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -1048,6 +1111,11 @@
+                                    db2020_set_probe_intc);
+     object_class_property_set_description(oc, "probe-intc",
+                                           "Probe interrupt masks and line registers without IRQ delivery (default off)");
++    object_class_property_add_bool(oc, "probe-dma-init",
++                                   db2020_get_probe_dma_init,
++                                   db2020_set_probe_dma_init);
++    object_class_property_set_description(oc, "probe-dma-init",
++                                          "Probe DMA startup registers without transfers or IRQs (default off)");
+     object_class_property_add_bool(oc, "probe-iram", db2020_get_probe_iram,
+                                    db2020_set_probe_iram);
+     object_class_property_set_description(oc, "probe-iram",

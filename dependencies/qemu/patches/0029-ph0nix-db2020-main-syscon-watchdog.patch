@@ -1,0 +1,124 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -64,8 +64,20 @@
+ };
+ 
+ static const hwaddr db2020_syscon_probe_addresses[] = {
+-    0xf9090010, 0xf9090012, 0xf9090014, 0xf9090016, 0xf9090018, 0xf909001a,
+-    0xf909001c, 0xf9090050, 0xf9090054,
++    0xf9090002, 0xf9090004, 0xf9090006, 0xf9090008, 0xf909000a, 0xf909000c,
++    0xf909000e, 0xf9090010, 0xf9090012, 0xf9090014, 0xf9090016, 0xf9090018,
++    0xf909001a, 0xf909001c, 0xf909001e, 0xf909002e, 0xf9090030, 0xf9090032,
++    0xf9090036, 0xf9090038, 0xf909003a, 0xf909003e, 0xf9090044, 0xf9090050,
++    0xf9090054,
++};
++
++static const struct {
++    hwaddr addr;
++    uint32_t value;
++} db2020_watchdog_probe_key[] = {
++    { 0xf9010010, 0xaa },
++    { 0xf9010024, 0x5a },
++    { 0xf901002c, 0xa5 },
+ };
+ 
+ typedef struct DB2020ProbeWord {
+@@ -97,6 +109,8 @@
+     uint16_t probe_syscon_values[ARRAY_SIZE(db2020_syscon_probe_addresses)];
+     uint16_t probe_pll_value;
+     int64_t probe_pll_ready_ns;
++    unsigned probe_watchdog_step;
++    bool probe_watchdog_key;
+     bool probe_bank_map_enabled;
+     bool probe_emc_config_enabled;
+     bool probe_power_enabled;
+@@ -244,6 +258,32 @@
+     return MEMTX_DECODE_ERROR;
+ }
+ 
++static bool db2020_probe_watchdog_write(DB2020K800iMachineState *state,
++                                       hwaddr addr, uint64_t value, unsigned size)
++{
++    if (!state->probe_watchdog_key) {
++        return false;
++    }
++    for (unsigned index = 0; index < ARRAY_SIZE(db2020_watchdog_probe_key);
++         index++) {
++        if (addr != db2020_watchdog_probe_key[index].addr) {
++            continue;
++        }
++        if (size != 4 || value != db2020_watchdog_probe_key[index].value ||
++            (index != 0 && index != state->probe_watchdog_step)) {
++            state->probe_watchdog_step = 0;
++            return false;
++        }
++        state->probe_watchdog_step =
++            (index + 1) % ARRAY_SIZE(db2020_watchdog_probe_key);
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: watchdog probe key %u addr=0x%08"
++                      PRIx64 " size=%u value=0x%02" PRIx64 "\n", index + 1,
++                      (uint64_t)addr, size, value);
++        return true;
++    }
++    return false;
++}
++
+ static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
+                                         uint64_t value, unsigned size,
+                                         MemTxAttrs attrs)
+@@ -252,6 +292,9 @@
+     DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+     uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+ 
++    if (db2020_probe_watchdog_write(state, addr, value, size)) {
++        return MEMTX_OK;
++    }
+     if (syscon) {
+         if (addr == DB2020_PROBE_PLL_ADDR) {
+             value &= ~DB2020_PROBE_PLL_LOCK;
+@@ -487,6 +530,7 @@
+     state->probe_write_valid = false;
+     state->probe_pll_value = 0;
+     state->probe_pll_ready_ns = 0;
++    state->probe_watchdog_step = 0;
+     memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+     memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
+     if (state->probe_emc_config_enabled) {
+@@ -558,6 +602,16 @@
+ static void db2020_set_probe_syscon(Object *obj, bool enable, Error **errp)
+ {
+     DB2020_K800I_MACHINE(obj)->probe_syscon = enable;
++}
++
++static bool db2020_get_probe_watchdog_key(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_watchdog_key;
++}
++
++static void db2020_set_probe_watchdog_key(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_watchdog_key = enable;
+ }
+ 
+ static void db2020_set_probe_work_ram(Object *obj, bool enable, Error **errp)
+@@ -804,7 +858,7 @@
+         state->probe_write_latch || state->probe_setup_latches ||
+         state->probe_bank_latches || state->probe_bank_map_enabled ||
+         state->probe_power_enabled || state->probe_syscon ||
+-        state->probe_emc_config_enabled) {
++        state->probe_emc_config_enabled || state->probe_watchdog_key) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -884,6 +938,11 @@
+                                    db2020_set_probe_syscon);
+     object_class_property_set_description(oc, "probe-syscon",
+                                           "Probe early SYSCON registers and PLL lock (default off)");
++    object_class_property_add_bool(oc, "probe-watchdog-key",
++                                   db2020_get_probe_watchdog_key,
++                                   db2020_set_probe_watchdog_key);
++    object_class_property_set_description(oc, "probe-watchdog-key",
++                                          "Probe watchdog key writes without a timer (default off)");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);

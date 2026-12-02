@@ -1,0 +1,141 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -6,6 +6,7 @@
+     bool
+     depends on ARM && TCG
+     select GENERIC_LOADER
++    select PFLASH_CFI01
+     select PFLASH_CFI02
+ 
+ config ARM_VIRT
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -20,8 +20,10 @@
+ #define DB2020_PROBE_NOR_BASE 0x44000000ULL
+ #define DB2020_PROBE_NOR_SIZE (64 * MiB)
+ #define DB2020_PROBE_NOR_SECTOR_SIZE (128 * KiB)
++#define DB2020_PROBE_EMPTY_CS_BASE 0x48000000ULL
++#define DB2020_PROBE_EMPTY_CS_END 0x58000000ULL
+ #define DB2020_EARLY_RAM_BASE 0xf3000000ULL
+-#define DB2020_EARLY_RAM_SIZE (4 * KiB)
++#define DB2020_EARLY_RAM_SIZE (16 * KiB)
+ #define DB2020_PROBE_WORK_RAM_BASE 0x20000000ULL
+ #define DB2020_PROBE_WORK_RAM_SIZE (16 * KiB)
+ #define DB2020_PROBE_REG_ADDR 0x14000000U
+@@ -88,6 +90,8 @@
+     bool probe_setup_latches;
+     bool probe_bank_latches;
+     bool probe_work_ram_enabled;
++    bool probe_empty_cs;
++    bool probe_nor_cfi01;
+     bool early_stack_ram;
+     bool early_tcm;
+ };
+@@ -117,6 +121,13 @@
+     return NULL;
+ }
+ 
++static bool db2020_empty_cs(const DB2020K800iMachineState *state, hwaddr addr,
++                            unsigned size)
++{
++    return state->probe_empty_cs && addr >= DB2020_PROBE_EMPTY_CS_BASE &&
++           addr <= DB2020_PROBE_EMPTY_CS_END - size;
++}
++
+ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                                        uint64_t *value, unsigned size,
+                                        MemTxAttrs attrs)
+@@ -161,6 +172,13 @@
+                                                  state->probe_halfword_value;
+         qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+                       " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    if (db2020_empty_cs(state, addr, size)) {
++        *value = UINT64_MAX >> (64 - size * 8);
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: empty CS read addr=0x%08" PRIx64
++                      " size=%u value=0x%" PRIx64 "\n", (uint64_t)addr,
+                       size, *value);
+         return MEMTX_OK;
+     }
+@@ -229,6 +247,12 @@
+                       (uint64_t)addr, size, value);
+         return MEMTX_OK;
+     }
++    if (db2020_empty_cs(state, addr, size)) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: empty CS write addr=0x%08" PRIx64
++                      " size=%u value=0x%" PRIx64 " (ignored)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
+     qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped write addr=0x%08" PRIx64
+                   " size=%u value=0x%" PRIx64 "\n", (uint64_t)addr, size,
+                   value);
+@@ -400,6 +424,26 @@
+ static bool db2020_get_probe_work_ram(Object *obj, Error **errp)
+ {
+     return DB2020_K800I_MACHINE(obj)->probe_work_ram_enabled;
++}
++
++static bool db2020_get_probe_empty_cs(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_empty_cs;
++}
++
++static void db2020_set_probe_empty_cs(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_empty_cs = enable;
++}
++
++static bool db2020_get_probe_nor_cfi01(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_nor_cfi01;
++}
++
++static void db2020_set_probe_nor_cfi01(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_nor_cfi01 = enable;
+ }
+ 
+ static void db2020_set_probe_work_ram(Object *obj, bool enable, Error **errp)
+@@ -607,10 +651,16 @@
+             error_report("db2020-k800i: probe NOR requires readonly=on");
+             exit(EXIT_FAILURE);
+         }
+-        pflash_cfi02_register(DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
+-                              DB2020_PROBE_NOR_SIZE, blk,
+-                              DB2020_PROBE_NOR_SECTOR_SIZE, 1, 2,
+-                              0xffff, 0xffff, 0xffff, 0xffff, 0x555, 0x2aa, 0);
++        if (state->probe_nor_cfi01) {
++            pflash_cfi01_register(DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
++                                  DB2020_PROBE_NOR_SIZE, blk, 256 * KiB, 2,
++                                  0xffff, 0xffff, 0xffff, 0xffff, 0);
++        } else {
++            pflash_cfi02_register(DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
++                                  DB2020_PROBE_NOR_SIZE, blk,
++                                  DB2020_PROBE_NOR_SECTOR_SIZE, 1, 2,
++                                  0xffff, 0xffff, 0xffff, 0xffff, 0x555, 0x2aa, 0);
++        }
+     }
+     if (state->early_stack_ram) {
+         memory_region_init_ram(&state->early_ram, NULL,
+@@ -705,6 +755,16 @@
+                                    db2020_set_probe_work_ram);
+     object_class_property_set_description(oc, "probe-work-ram",
+                                           "Map 16 KiB of diagnostic RAM at 0x20000000 (default off)");
++    object_class_property_add_bool(oc, "probe-empty-cs",
++                                   db2020_get_probe_empty_cs,
++                                   db2020_set_probe_empty_cs);
++    object_class_property_set_description(oc, "probe-empty-cs",
++                                          "Return all ones for unmapped CS1 through CS3 (default off)");
++    object_class_property_add_bool(oc, "probe-nor-cfi01",
++                                   db2020_get_probe_nor_cfi01,
++                                   db2020_set_probe_nor_cfi01);
++    object_class_property_set_description(oc, "probe-nor-cfi01",
++                                          "Use Intel-style CFI for the read-only probe NOR (default off)");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);

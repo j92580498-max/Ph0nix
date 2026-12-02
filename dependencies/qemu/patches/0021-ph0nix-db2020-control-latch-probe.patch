@@ -1,0 +1,105 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index 5b5c867..2182bb3 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -41,11 +41,13 @@ struct DB2020K800iMachineState {
+     MemoryRegion tcm[ARRAY_SIZE(db2020_tcm_banks)];
+     uint32_t tcm_config[ARRAY_SIZE(db2020_tcm_banks)];
+     uint64_t ram_base;
++    uint32_t probe_reg_initial;
+     uint32_t probe_reg_value;
+     uint32_t probe_write_value;
+     uint16_t probe_halfword_initial;
+     uint16_t probe_halfword_value;
+     bool probe_reg_enabled;
++    bool probe_reg_latch;
+     bool probe_halfword_enabled;
+     bool probe_early_write;
+     bool probe_write_latch;
+@@ -95,6 +97,13 @@ static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
+ {
+     DB2020K800iMachineState *state = opaque;
+ 
++    if (state->probe_reg_latch && addr == DB2020_PROBE_REG_ADDR && size == 4) {
++        state->probe_reg_value = value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
+     if (state->probe_write_latch && addr == DB2020_PROBE_WRITE_ADDR &&
+         size == 4 && (state->probe_write_valid || value == DB2020_PROBE_WRITE_VALUE)) {
+         state->probe_write_value = value;
+@@ -150,7 +159,7 @@ static void db2020_set_ram_base(Object *obj, Visitor *visitor, const char *name,
+ static void db2020_get_probe_reg(Object *obj, Visitor *visitor, const char *name,
+                                 void *opaque, Error **errp)
+ {
+-    uint32_t value = DB2020_K800I_MACHINE(obj)->probe_reg_value;
++    uint32_t value = DB2020_K800I_MACHINE(obj)->probe_reg_initial;
+ 
+     visit_type_uint32(visitor, name, &value, errp);
+ }
+@@ -162,11 +171,22 @@ static void db2020_set_probe_reg(Object *obj, Visitor *visitor, const char *name
+     uint32_t value;
+ 
+     if (visit_type_uint32(visitor, name, &value, errp)) {
++        state->probe_reg_initial = value;
+         state->probe_reg_value = value;
+         state->probe_reg_enabled = true;
+     }
+ }
+ 
++static bool db2020_get_probe_reg_latch(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_reg_latch;
++}
++
++static void db2020_set_probe_reg_latch(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_reg_latch = enable;
++}
++
+ static void db2020_get_probe_halfword(Object *obj, Visitor *visitor,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+@@ -194,6 +214,7 @@ static void db2020_probe_reset(void *opaque)
+ {
+     DB2020K800iMachineState *state = opaque;
+ 
++    state->probe_reg_value = state->probe_reg_initial;
+     state->probe_halfword_value = state->probe_halfword_initial;
+     state->probe_write_valid = false;
+ }
+@@ -352,6 +373,10 @@ static void db2020_k800i_init(MachineState *machine)
+     MemoryRegion *system_memory = get_system_memory();
+     CPUState *cpu;
+ 
++    if (state->probe_reg_latch && !state->probe_reg_enabled) {
++        error_report("db2020-k800i: probe-14000000-latch requires probe-14000000");
++        exit(EXIT_FAILURE);
++    }
+     if (!machine->ram || state->ram_base >= DB2020_ADDRESS_SPACE_SIZE ||
+         machine->ram_size > DB2020_ADDRESS_SPACE_SIZE - state->ram_base) {
+         error_report("db2020-k800i: RAM must fit within the 32-bit address space");
+@@ -389,7 +414,8 @@ static void db2020_k800i_init(MachineState *machine)
+     if (state->early_tcm) {
+         db2020_tcm_init(state, ARM_CPU(cpu), system_memory);
+     }
+-    if (state->probe_halfword_enabled || state->probe_write_latch) {
++    if (state->probe_reg_latch || state->probe_halfword_enabled ||
++        state->probe_write_latch) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -425,6 +451,11 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                               NULL, NULL);
+     object_class_property_set_description(oc, "probe-14000000",
+                                           "Override 32-bit bus reads at 0x14000000");
++    object_class_property_add_bool(oc, "probe-14000000-latch",
++                                   db2020_get_probe_reg_latch,
++                                   db2020_set_probe_reg_latch);
++    object_class_property_set_description(oc, "probe-14000000-latch",
++                                          "Store 32-bit writes to probe-14000000 (default off)");
+     object_class_property_add_bool(oc, "probe-early-write",
+                                    db2020_get_probe_early_write,
+                                    db2020_set_probe_early_write);

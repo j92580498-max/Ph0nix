@@ -1,0 +1,3948 @@
+diff --git a/hw/arm/db2010-hash.c b/hw/arm/db2010-hash.c
+index 988405b..a0f47fe 100644
+--- a/hw/arm/db2010-hash.c
++++ b/hw/arm/db2010-hash.c
+@@ -44,44 +44,42 @@ static const char *hash_command(DB2010Hash *h, uint32_t command)
+     return NULL;
+ }
+ 
+-static const char *hash_rule(void *opaque, const DB2010DecodedAccess *d,
+-                             DB2010Access *a)
++const char *dbhash_word_access(DB2010Hash *h, unsigned offset, bool write,
++                               uint32_t *value, uint32_t seed, bool allow_kgen)
+ {
+-    DB2010Hash *h = opaque;
+-    unsigned offset = a->address - 0xf9030000;
+-    if (!a->write) {
+-        if (offset == 4) { a->value = h->status; return NULL; }
++    if (!write) {
++        if (offset == 4) { *value = h->status; return NULL; }
+         if (offset >= 0x18 && offset <= 0x28 && h->state_valid &&
+             !h->input_active && !h->loading_state) {
+             /* The original driver saves and restores the five words unchanged.
+              * Bus words expose digest bytes in big-endian SHA-1 order. */
+-            a->value = ldl_be_p(h->context + offset - 0x18);
++            *value = ldl_be_p(h->context + offset - 0x18);
+             return NULL;
+         }
+         return "hash_read_unmodeled";
+     }
+     switch (offset) {
+     case 0:
+-        return hash_command(h, a->value);
++        return hash_command(h, *value);
+     case 4:
+         /* Bit 0 belongs to the separately scoped ETX status latch. */
+-        return a->value ? "hash_status_write_unmodeled" : NULL;
++        return *value ? "hash_status_write_unmodeled" : NULL;
+     case 0x0c:
+-        if (a->value != 0 && a->value != 3 && a->value != 4) {
++        if (*value != 0 && *value != 3 && (*value != 4 || !allow_kgen)) {
+             return "hash_mode_unmodeled";
+         }
+         if (h->input_active || h->loading_state) { return "hash_fifo_incomplete"; }
+-        h->mode = a->value;
++        h->mode = *value;
+         h->status = 0;
+         return NULL;
+     case 0x10:
+         if (!h->mode) { return "hash_mode_unselected"; }
+-        if (a->value != 0x80408040) { return "hash_seed_unmodeled"; }
+-        h->seed = a->value;
++        if (*value != seed) { return "hash_seed_unmodeled"; }
++        h->seed = *value;
+         return NULL;
+     case 0x14:
+         if (h->loading_state) {
+-            stl_be_p(h->context + 4 * h->words, a->value);
++            stl_be_p(h->context + 4 * h->words, *value);
+             if (++h->words == 5) {
+                 h->loading_state = false;
+                 h->state_valid = true;
+@@ -89,7 +87,7 @@ static const char *hash_rule(void *opaque, const DB2010DecodedAccess *d,
+                 h->restores++;
+             }
+         } else if (h->input_active) {
+-            stl_le_p(h->block + 4 * h->words, a->value);
++            stl_le_p(h->block + 4 * h->words, *value);
+             if (++h->words == 16) {
+                 dbk_compress(h->context, h->block);
+                 h->input_active = false;
+@@ -105,6 +103,13 @@ static const char *hash_rule(void *opaque, const DB2010DecodedAccess *d,
+     }
+ }
+ 
++static const char *hash_rule(void *opaque, const DB2010DecodedAccess *d,
++                             DB2010Access *a)
++{
++    return dbhash_word_access(opaque, a->address - 0xf9030000, a->write,
++                             &a->value, 0x80408040, true);
++}
++
+ const DB2010RegMap *dbhash_map(void)
+ {
+     static const DB2010RegRule rules[] = {
+diff --git a/hw/arm/db2010-hash.h b/hw/arm/db2010-hash.h
+index 4ccae46..1382dc6 100644
+--- a/hw/arm/db2010-hash.h
++++ b/hw/arm/db2010-hash.h
+@@ -19,6 +19,8 @@ typedef struct DB2010Hash {
+ 
+ void dbhash_reset(DB2010Hash *hash);
+ bool dbhash_valid(const DB2010Hash *hash);
++const char *dbhash_word_access(DB2010Hash *hash, unsigned offset, bool write,
++                               uint32_t *value, uint32_t seed, bool allow_kgen);
+ const DB2010RegMap *dbhash_map(void);
+ const char *dbhash_access(void *opaque, DB2010Access *access);
+ QDict *dbhash_snapshot(const DB2010Hash *hash);
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index 78634ac..308a24c 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -5,16 +5,25 @@
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
+ #include "qemu/datadir.h"
++#include "qemu/bswap.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/timer.h"
+ #include "qemu/units.h"
++#include "hw/core/irq.h"
++#include "hw/core/cpu.h"
+ #include "system/address-spaces.h"
+ #include "system/block-backend-global-state.h"
+ #include "system/blockdev.h"
++#include "system/memory.h"
+ #include "system/reset.h"
++#include "system/runstate.h"
+ #include "target/arm/cpregs.h"
++#include "ui/console.h"
++#include "ui/surface.h"
++#include "db2010-hash.h"
++#include "db2010-rtc-retained.h"
+ 
+ #define TYPE_DB2020_K800I_MACHINE MACHINE_TYPE_NAME("db2020-k800i")
+ #define DB2020_ADDRESS_SPACE_SIZE (1ULL << 32)
+@@ -32,6 +41,8 @@
+ #define DB2020_PROBE_REG_ADDR 0x14000000U
+ #define DB2020_PROBE_WRITE_ADDR 0x14000004U
+ #define DB2020_PROBE_WRITE_VALUE 0x8888U
++#define DB2020_PROBE_CHIP_ID_ADDR 0xf9090000U
++#define DB2020_PROBE_CHIP_ID 0x9900U
+ #define DB2020_PROBE_HALFWORD_ADDR 0xf9090052U
+ #define DB2020_PROBE_PLL_ADDR 0xf9090080U
+ #define DB2020_PROBE_PLL_ENABLE BIT(4)
+@@ -40,18 +51,106 @@
+ #define DB2020_PROBE_BANK_MAP_ADDR 0x14000028U
+ #define DB2020_PROBE_EMC_CONFIG_ADDR 0x14000030U
+ #define DB2020_PROBE_POWER_ADDR 0xf9050058U
++#define DB2020_PROBE_F905005E_ADDR 0xf905005eU
++#define DB2020_PROBE_F905004C_ADDR 0xf905004cU
++#define DB2020_PROBE_F905004A_ADDR 0xf905004aU
++#define DB2020_PROBE_F9050020_ADDR 0xf9050020U
++#define DB2020_PROBE_F9050014_ADDR 0xf9050014U
++#define DB2020_PROBE_F905001C_ADDR 0xf905001cU
++#define DB2020_PROBE_F9050018_ADDR 0xf9050018U
++#define DB2020_PROBE_F9050016_ADDR 0xf9050016U
++#define DB2020_PROBE_F9050010_ADDR 0xf9050010U
++#define DB2020_PROBE_F9050012_ADDR 0xf9050012U
++#define DB2020_PROBE_F9050056_ADDR 0xf9050056U
++#define DB2020_PROBE_F905005C_ADDR 0xf905005cU
++#define DB2020_PROBE_UART_INIT_FIRST 0x04U
++#define DB2020_PROBE_UART_INIT_LAST 0x26U
++#define DB2020_PROBE_UART_MODE_OFFSET 0x0aU
++#define DB2020_PROBE_UART_CONTROL_OFFSET 0x0cU
++#define DB2020_UART_CONTROL_FLOW_MASK (BIT(5) | BIT(9) | BIT(10))
++#define DB2020_PROBE_UART_MASK_OFFSET 0x12U
++#define DB2020_UART0_BASE 0xfb060000U
++#define DB2020_UART0_SIZE 0x40U
++#define DB2020_UART0_LINE_STATUS_OFFSET 0x0eU
++#define DB2020_UART0_TX_IDLE BIT(4)
++#define DB2020_HIGH_VECTORS_BASE 0xffff0000U
++#define DB2020_KEYPAD_CONTROL_ADDR 0xfb010000U
++#define DB2020_KEYPAD_SCAN_ADDR 0xfb010004U
++#define DB2020_KEYPAD_CONTROL_MASK 0x003fffffU
++#define DB2020_KEYPAD_IDLE_ROWS 0xffc00000U
++#define DB2020_KEYPAD_IDLE_SCAN 0x3fffffffU
++#define DB2020_HIGH_VECTORS_SIZE 0x10000U
++#define DB2020_PROBE_FC0400_BASE 0xfc040000U
++#define DB2020_PROBE_FC0400_SIZE 0x17U
++#define DB2020_PROBE_F905_LOW_BASE 0xf9050000U
++#define DB2020_PROBE_F905_LOW_SIZE 0x20U
++#define DB2020_PROBE_F905000E_ADDR 0xf905000eU
++#define DB2020_PROBE_F9050000_ADDR 0xf9050000U
++#define DB2020_PROBE_F9010000_ADDR 0xf9010000U
++#define DB2020_PROBE_F90B0000_ADDR 0xf90b0000U
++#define DB2020_PROBE_F904_BASE 0xf9040000U
++#define DB2020_PROBE_F904_SIZE 0x8U
++#define DB2020_PROBE_F907_BASE 0xf9070000U
++#define DB2020_PROBE_F9000000_BASE 0xf9000000U
++#define DB2020_PROBE_F9000000_SIZE 0x76U
+ #define DB2020_PROBE_INTC_BASE 0xfb020100ULL
+ #define DB2020_PROBE_INTC_STRIDE 0x100
++#define DB2020_PROBE_INTC_STATUS 0x00
+ #define DB2020_PROBE_INTC_MIR 0x04
+-#define DB2020_PROBE_INTC_CONTROL 0x18
++#define DB2020_PROBE_INTC_SELECT 0x10
++#define DB2020_PROBE_INTC_ACK 0x18
+ #define DB2020_PROBE_INTC_ILR_BASE 0x1c
++#define DB2020_PROBE_INTC_AUX 0x9c
+ #define DB2020_PROBE_INTC_BANKS 3
+ #define DB2020_PROBE_INTC_LINES 32
++#define DB2020_TIMER_HZ 131072
++#define DB2020_TIMER_CHANNELS 2
+ #define DB2020_PROBE_DMA_BASE 0xf2000000ULL
++#define DB2020_PROBE_HASH_BASE 0xf9030000U
++#define DB2020_PROBE_F500_CONTROL_ADDR 0xf5000800U
++#define DB2020_PROBE_FA_CONTROL_BASE 0xfa020000U
++#define DB2020_PROBE_FA_PREPARE_ADDR 0xfa040008U
++#define DB2020_PROBE_FA_MASK_ADDR 0xfa04000cU
++#define DB2020_PROBE_FA_PENDING_ADDR 0xfa040010U
++#define DB2020_PROBE_GAM_BASE 0xf7000000ULL
++#define DB2020_PROBE_GAM_SIZE 0x10000U
++#define DB2020_PROBE_GAM_VERSION 0x00004100U
++#define DB2020_PROBE_GAM_BUSY_OFFSET 0x1c08U
++#define DB2020_PROBE_NAND_BASE 0x24000000ULL
++#define DB2020_PROBE_NAND_SIZE 0x1000U
++#define DB2020_PROBE_NAND_DATA_OFFSET 0x04U
++#define DB2020_PROBE_NAND_ADDRESS_OFFSET 0x08U
++#define DB2020_PROBE_NAND_COMMAND_OFFSET 0x10U
++#define DB2020_PROBE_NAND_FIFO_STATUS_OFFSET 0x18U
++#define DB2020_PROBE_NAND_READY_OFFSET 0x1cU
++#define DB2020_PROBE_NAND_CMD2_OFFSET 0x20U
++#define DB2020_PROBE_NAND_CMD3_OFFSET 0x24U
++#define DB2020_PROBE_NAND_FIFO_OFFSET 0x54U
++#define DB2020_PROBE_NAND_PAGE_SIZE 512U
++#define DB2020_PROBE_NAND_PAGE_STRIDE (DB2020_PROBE_NAND_PAGE_SIZE + 16U)
++#define DB2020_PROBE_NAND_PAGE_COUNT 0x20000U
++#define DB2020_PROBE_NAND_BLOCK_PAGES 32U
++#define DB2020_PROBE_NAND_STORAGE_SIZE \
++    (DB2020_PROBE_NAND_PAGE_COUNT * DB2020_PROBE_NAND_PAGE_STRIDE)
++#define DB2020_PROBE_NAND_STATUS_READY 0xc0U
+ #define DB2020_TCM_BASE_MASK 0xfffff000U
+ #define DB2020_TCM_ENABLE 1U
++#define DB2020_K800I_DISPLAY_WIDTH 240
++#define DB2020_K800I_DISPLAY_HEIGHT 320
++#define DB2020_K800I_FRAMEBUFFER_BASE 0x20e80000ULL
++#define DB2020_K800I_FRAMEBUFFER_SIZE \
++    (DB2020_K800I_DISPLAY_WIDTH * DB2020_K800I_DISPLAY_HEIGHT * 2)
++#define DB2020_K800I_DISPLAY_REFRESH_MS 50
+ OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
+ 
++typedef enum DB2020NandOperation {
++    DB2020_NAND_IDLE,
++    DB2020_NAND_READ_ID,
++    DB2020_NAND_READ,
++    DB2020_NAND_PROGRAM,
++    DB2020_NAND_ERASE,
++} DB2020NandOperation;
++
+ static const struct {
+     const char *name;
+     unsigned size;
+@@ -73,12 +172,36 @@ static const hwaddr db2020_bank_probe_addresses[] = {
+     0x14000018, 0x1400001c, 0x14000020, 0x14000024,
+ };
+ 
++static const hwaddr db2020_uart_probe_bases[] = {
++    0xfb060000, 0xfb070000, 0xfb080000,
++};
++
++static const uint8_t db2020_fc0400_probe_offsets[] = {
++    0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0c, 0x0d, 0x0e, 0x0f, 0x12,
++    0x15, 0x16,
++};
++
++static const uint8_t db2020_f9000000_probe_offsets[] = {
++    0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x0c, 0x0e, 0x10, 0x12,
++    0x14, 0x16, 0x18, 0x1a, 0x1c, 0x1e, 0x20, 0x22, 0x24, 0x26,
++    0x28, 0x2a, 0x2c, 0x2e, 0x30, 0x3c, 0x40, 0x44, 0x48, 0x4c,
++    0x50, 0x54, 0x58, 0x5c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x74,
++};
++
++static const uint8_t db2020_f905_low_probe_offsets[] = {
++    0x02, 0x04, 0x06, 0x08, 0x0c, 0x1e,
++};
++
++static const uint8_t db2020_fa_probe_control_offsets[] = {
++    0x00, 0x0e, 0x10, 0x1e, 0x20, 0x22, 0x24, 0x26, 0x28, 0x2a, 0x3e,
++};
++
+ static const hwaddr db2020_syscon_probe_addresses[] = {
+     0xf9090002, 0xf9090004, 0xf9090006, 0xf9090008, 0xf909000a, 0xf909000c,
+     0xf909000e, 0xf9090010, 0xf9090012, 0xf9090014, 0xf9090016, 0xf9090018,
+-    0xf909001a, 0xf909001c, 0xf909001e, 0xf909002e, 0xf9090030, 0xf9090032,
+-    0xf9090036, 0xf9090038, 0xf909003a, 0xf909003e, 0xf9090044, 0xf9090050,
+-    0xf9090054,
++    0xf909001a, 0xf909001c, 0xf909001e, 0xf909002c, 0xf909002e, 0xf9090030,
++    0xf9090032, 0xf9090036, 0xf9090038, 0xf909003a, 0xf909003e, 0xf9090044,
++    0xf9090050, 0xf9090054,
+ };
+ 
+ static const struct {
+@@ -95,6 +218,11 @@ typedef struct DB2020ProbeWord {
+     bool written;
+ } DB2020ProbeWord;
+ 
++typedef struct DB2020TCMRegion {
++    struct DB2020K800iMachineState *state;
++    unsigned bank;
++} DB2020TCMRegion;
++
+ struct DB2020K800iMachineState {
+     MachineState parent_obj;
+     MemoryRegion unmapped;
+@@ -103,6 +231,24 @@ struct DB2020K800iMachineState {
+     MemoryRegion probe_work_ram;
+     MemoryRegion probe_iram_region;
+     MemoryRegion tcm[ARRAY_SIZE(db2020_tcm_banks)];
++    DB2020TCMRegion tcm_region[ARRAY_SIZE(db2020_tcm_banks)];
++    uint8_t *tcm_data[ARRAY_SIZE(db2020_tcm_banks)];
++    ARMBoardHooks cpu_hooks;
++    QemuConsole *display;
++    QEMUTimer *display_timer;
++    MemoryRegion display_framebuffer;
++    MemoryRegion uart0;
++    MemoryRegion high_vectors;
++    MemoryRegion probe_gam;
++    MemoryRegion probe_nand;
++    MemoryRegion probe_nand_storage;
++    uint16_t uart0_regs[DB2020_UART0_SIZE / 2];
++    uint32_t uart0_status_reads;
++    uint32_t uart0_tx_count;
++    uint64_t probe_reset_count;
++    uint32_t *display_pixels;
++    uint8_t *display_guest_framebuffer;
++    bool display_framebuffer_ready;
+     uint32_t tcm_config[ARRAY_SIZE(db2020_tcm_banks)];
+     uint64_t ram_base;
+     uint32_t probe_reg_initial;
+@@ -117,17 +263,124 @@ struct DB2020K800iMachineState {
+     uint16_t probe_halfword_value;
+     uint16_t probe_power_initial;
+     uint16_t probe_power_value;
++    uint16_t probe_f905005e_value;
++    uint16_t probe_f905004c_initial;
++    uint16_t probe_f905004c_value;
++    uint16_t probe_f905004a_initial;
++    uint16_t probe_f905004a_value;
++    uint16_t probe_f9050020_initial;
++    uint16_t probe_f9050020_value;
++    uint16_t probe_f9050014_initial;
++    uint16_t probe_f9050014_value;
++    uint16_t probe_f905001c_initial;
++    uint16_t probe_f905001c_value;
++    uint16_t probe_f9050018_initial;
++    uint16_t probe_f9050018_value;
++    uint16_t probe_f9050016_initial;
++    uint16_t probe_f9050016_value;
++    uint16_t probe_f9050010_initial;
++    uint16_t probe_f9050010_value;
++    uint16_t probe_f9050012_initial;
++    uint16_t probe_f9050012_value;
++    uint16_t probe_f9050056_initial;
++    uint16_t probe_f9050056_value;
++    uint16_t probe_f905005c_initial;
++    uint16_t probe_f905005c_value;
++    uint16_t probe_fb06000a_initial;
++    uint16_t probe_fb06000a_value[ARRAY_SIZE(db2020_uart_probe_bases)];
++    uint16_t probe_fb06000c_initial;
++    uint16_t probe_fb06000c_value[ARRAY_SIZE(db2020_uart_probe_bases)];
++    uint16_t probe_uart_init[ARRAY_SIZE(db2020_uart_probe_bases)]
++                            [DB2020_PROBE_UART_INIT_LAST / 2 + 1];
++    uint16_t probe_fb060012_initial;
++    uint16_t probe_fb060012_value[ARRAY_SIZE(db2020_uart_probe_bases)];
++    uint8_t probe_fc0400_values[DB2020_PROBE_FC0400_SIZE];
++    uint16_t probe_f905_low_values[DB2020_PROBE_F905_LOW_SIZE / 2];
++    DB2010RtcRetained probe_rtc_retained;
++    uint32_t probe_rtc_seconds;
++    int64_t probe_rtc_epoch_ns;
++    uint16_t probe_f905000e_value;
++    uint16_t probe_f9050000_value;
++    uint32_t probe_f9010000_values[13];
++    uint32_t probe_f90b0000_values[9];
++    uint16_t probe_f904_values[DB2020_PROBE_F904_SIZE / 2];
++    uint16_t probe_f907_values[DB2020_PROBE_F904_SIZE / 2];
++    uint16_t probe_f9000000_values[DB2020_PROBE_F9000000_SIZE];
+     uint16_t probe_syscon_values[ARRAY_SIZE(db2020_syscon_probe_addresses)];
++    uint16_t probe_fa_control[ARRAY_SIZE(db2020_fa_probe_control_offsets)];
++    uint32_t probe_fa_mask;
++    uint32_t keypad_control;
++    uint16_t probe_f500_control_value;
++    DB2010Hash probe_hash_state;
++    uint32_t probe_gam_regs[DB2020_PROBE_GAM_SIZE / 4];
++    uint32_t probe_nand_regs[DB2020_PROBE_NAND_SIZE / 4];
++    uint8_t *probe_nand_pages;
++    uint8_t probe_nand_buffer[DB2020_PROBE_NAND_PAGE_STRIDE];
++    DB2020NandOperation probe_nand_operation;
++    uint32_t probe_nand_row;
++    unsigned probe_nand_column;
++    unsigned probe_nand_area;
++    bool probe_nand_read_status;
++    bool probe_nand_failed;
+     uint16_t probe_pll_value;
+     int64_t probe_pll_ready_ns;
+     unsigned probe_watchdog_step;
+     bool probe_watchdog_key;
+     uint32_t probe_intc_masks[DB2020_PROBE_INTC_BANKS];
+     uint32_t probe_intc_ilr[DB2020_PROBE_INTC_BANKS][DB2020_PROBE_INTC_LINES];
++    uint32_t probe_intc_aux[DB2020_PROBE_INTC_BANKS];
++    uint32_t probe_intc_pending[DB2020_PROBE_INTC_BANKS];
++    uint32_t probe_intc_status[DB2020_PROBE_INTC_BANKS];
++    uint32_t probe_intc_logged_status[DB2020_PROBE_INTC_BANKS];
++    bool probe_intc_logged_level;
++    uint32_t probe_intc_selected_line[DB2020_PROBE_INTC_BANKS];
++    bool probe_intc_selected_valid[DB2020_PROBE_INTC_BANKS];
++    qemu_irq cpu_irq;
++    QEMUTimer *irq_timer;
++    uint32_t timer_control;
++    uint32_t timer_load[DB2020_TIMER_CHANNELS];
++    uint32_t timer_counter[DB2020_TIMER_CHANNELS];
++    uint32_t timer_fraction[DB2020_TIMER_CHANNELS];
++    bool timer_load_written[DB2020_TIMER_CHANNELS];
++    int64_t timer_last_ns;
++    uint32_t probe_f90b_control;
++    uint32_t probe_f90b_load[DB2020_TIMER_CHANNELS];
++    uint32_t probe_f90b_counter[DB2020_TIMER_CHANNELS];
++    uint32_t probe_f90b_fraction[DB2020_TIMER_CHANNELS];
++    bool probe_f90b_load_written[DB2020_TIMER_CHANNELS];
++    int64_t probe_f90b_last_ns;
++    bool probe_f901_reset_armed;
++    bool probe_f901_reset_30_zero;
+     bool probe_intc;
+     uint32_t probe_dma_config;
+     uint32_t probe_dma_sync;
+     bool probe_dma_init;
++    bool probe_f905005e_write;
++    bool probe_f905004c_enabled;
++    bool probe_f905004a_enabled;
++    bool probe_f9050020_enabled;
++    bool probe_f9050014_enabled;
++    bool probe_f905001c_enabled;
++    bool probe_f9050018_enabled;
++    bool probe_f9050016_enabled;
++    bool probe_f9050010_enabled;
++    bool probe_f9050012_enabled;
++    bool probe_f9050056_enabled;
++    bool probe_f905005c_enabled;
++    bool probe_fb06000c_enabled;
++    bool probe_fc0400_enabled;
++    bool probe_f905_low_enabled;
++    bool probe_rtc_clock;
++    bool probe_f905000e_enabled;
++    bool probe_f9050000_enabled;
++    bool probe_f9010000_enabled;
++    bool probe_f90b0000_enabled;
++    bool probe_f904_low_enabled;
++    bool probe_fa_enabled;
++    bool probe_hash;
++    bool probe_f500_control;
++    bool probe_gam_enabled;
++    bool probe_f9000000_enabled;
+     bool probe_bank_map_enabled;
+     bool probe_emc_config_enabled;
+     bool probe_power_enabled;
+@@ -143,9 +396,79 @@ struct DB2020K800iMachineState {
+     bool probe_iram;
+     bool probe_empty_cs;
+     bool probe_nor_cfi01;
++    bool probe_nor_otp0_enabled;
++    uint16_t probe_nor_otp0[PFLASH_CFI01_OTP0_WORDS];
+     bool probe_syscon;
+     bool early_stack_ram;
+     bool early_tcm;
++    bool probe_tcm_watch;
++    bool probe_wfi_nop;
++};
++
++static void db2020_display_update(void *opaque)
++{
++    DB2020K800iMachineState *state = opaque;
++    const uint8_t *framebuffer = state->display_guest_framebuffer;
++    bool non_black = false;
++
++    if (!framebuffer || !state->display) {
++        return;
++    }
++
++    for (unsigned index = 0;
++         index < DB2020_K800I_DISPLAY_WIDTH * DB2020_K800I_DISPLAY_HEIGHT;
++         index++) {
++        uint16_t pixel = lduw_le_p(framebuffer + index * 2);
++        unsigned r = (pixel >> 11) & 0x1f;
++        unsigned g = (pixel >> 5) & 0x3f;
++        unsigned b = pixel & 0x1f;
++
++        non_black |= pixel != 0;
++        r = (r << 3) | (r >> 2);
++        g = (g << 2) | (g >> 4);
++        b = (b << 3) | (b >> 2);
++        state->display_pixels[index] = 0xff000000 | (r << 16) | (g << 8) | b;
++    }
++
++    if (!non_black && !state->display_framebuffer_ready) {
++        return;
++    }
++    if (!state->display_framebuffer_ready) {
++        DisplaySurface *surface = qemu_create_displaysurface_from(
++            DB2020_K800I_DISPLAY_WIDTH, DB2020_K800I_DISPLAY_HEIGHT,
++            PIXMAN_x8r8g8b8, DB2020_K800I_DISPLAY_WIDTH * 4,
++            (uint8_t *)state->display_pixels);
++
++        qemu_console_set_surface(state->display, surface);
++        state->display_framebuffer_ready = true;
++    }
++    qemu_console_update_full(state->display);
++}
++
++static void db2020_display_refresh(void *opaque)
++{
++    DB2020K800iMachineState *state = opaque;
++
++    db2020_display_update(state);
++    timer_mod(state->display_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++              DB2020_K800I_DISPLAY_REFRESH_MS);
++}
++
++static void db2020_display_invalidate(void *opaque)
++{
++    db2020_display_update(opaque);
++}
++
++static bool db2020_display_gfx_update(void *opaque)
++{
++    db2020_display_update(opaque);
++    return true;
++}
++
++static const GraphicHwOps db2020_display_ops = {
++    .invalidate = db2020_display_invalidate,
++    .gfx_update = db2020_display_gfx_update,
+ };
+ 
+ static DB2020ProbeWord *db2020_probe_word(DB2020K800iMachineState *state,
+@@ -204,6 +527,248 @@ static uint16_t *db2020_probe_syscon_reg(DB2020K800iMachineState *state,
+     return NULL;
+ }
+ 
++static void db2020_timer_sync(DB2020K800iMachineState *state, int64_t now)
++{
++    uint64_t elapsed_ns;
++    unsigned channel;
++
++    if (now < state->timer_last_ns) {
++        now = state->timer_last_ns;
++    }
++    elapsed_ns = now - state->timer_last_ns;
++    state->timer_last_ns = now;
++
++    for (channel = 0; channel < DB2020_TIMER_CHANNELS; channel++) {
++        __uint128_t amount;
++        uint64_t ticks, period, sum;
++
++        if (!(state->timer_control & (1u << channel)) ||
++            !state->timer_load_written[channel]) {
++            state->timer_counter[channel] = 0;
++            state->timer_fraction[channel] = 0;
++            continue;
++        }
++        amount = (__uint128_t)elapsed_ns * DB2020_TIMER_HZ +
++                 state->timer_fraction[channel];
++        ticks = amount / NANOSECONDS_PER_SECOND;
++        state->timer_fraction[channel] =
++            amount % NANOSECONDS_PER_SECOND;
++        period = (uint64_t)state->timer_load[channel] + 1;
++        sum = state->timer_counter[channel] + ticks;
++        if (sum >= period) {
++            state->probe_intc_pending[1] |= 1u << (25 + channel);
++            sum %= period;
++        }
++        state->timer_counter[channel] = sum;
++    }
++}
++
++static void db2020_second_timer_sync(DB2020K800iMachineState *state, int64_t now)
++{
++    uint64_t elapsed_ns;
++    unsigned channel;
++
++    if (now < state->probe_f90b_last_ns) {
++        now = state->probe_f90b_last_ns;
++    }
++    elapsed_ns = now - state->probe_f90b_last_ns;
++    state->probe_f90b_last_ns = now;
++
++    for (channel = 0; channel < DB2020_TIMER_CHANNELS; channel++) {
++        __uint128_t amount;
++        uint64_t ticks, period, sum;
++
++        if (!(state->probe_f90b_control & (1u << channel)) ||
++            !state->probe_f90b_load_written[channel]) {
++            state->probe_f90b_counter[channel] = 0;
++            state->probe_f90b_fraction[channel] = 0;
++            continue;
++        }
++        amount = (__uint128_t)elapsed_ns * DB2020_TIMER_HZ +
++                 state->probe_f90b_fraction[channel];
++        ticks = amount / NANOSECONDS_PER_SECOND;
++        state->probe_f90b_fraction[channel] =
++            amount % NANOSECONDS_PER_SECOND;
++        period = (uint64_t)state->probe_f90b_load[channel] + 1;
++        sum = state->probe_f90b_counter[channel] + ticks;
++        if (sum >= period && channel == 0) {
++            state->probe_intc_pending[1] |= 1u << 26;
++        }
++        state->probe_f90b_counter[channel] = sum % period;
++    }
++}
++
++static void db2020_intc_update_irq(DB2020K800iMachineState *state)
++{
++    uint32_t status[DB2020_PROBE_INTC_BANKS];
++    uint32_t primary;
++    unsigned bank;
++
++    status[1] = state->probe_intc_pending[1] & ~state->probe_intc_masks[1];
++    status[2] = state->probe_intc_pending[2] & ~state->probe_intc_masks[2];
++    primary = state->probe_intc_pending[0];
++    if (status[1]) {
++        primary |= 1u << 28;
++    }
++    if (status[2]) {
++        primary |= 1u << 30;
++    }
++    status[0] = primary & ~state->probe_intc_masks[0];
++    for (bank = 0; bank < DB2020_PROBE_INTC_BANKS; bank++) {
++        unsigned line;
++
++        if (state->probe_intc_selected_valid[bank] || !status[bank]) {
++            continue;
++        }
++        for (line = DB2020_PROBE_INTC_LINES - 1;
++             line > 0 && !(status[bank] & (1u << line)); line--) {
++        }
++        state->probe_intc_selected_line[bank] = line;
++        state->probe_intc_selected_valid[bank] = true;
++    }
++    memcpy(state->probe_intc_status, status, sizeof(status));
++    if (memcmp(status, state->probe_intc_logged_status, sizeof(status)) != 0 ||
++        (status[0] != 0) != state->probe_intc_logged_level) {
++        qemu_log_mask(LOG_UNIMP,
++                      "db2020-k800i: IRQ pending=%08" PRIx32 "/%08" PRIx32
++                      "/%08" PRIx32 " mask=%08" PRIx32 "/%08" PRIx32
++                      "/%08" PRIx32 " status=%08" PRIx32 "/%08" PRIx32
++                      "/%08" PRIx32 " level=%u\n",
++                      state->probe_intc_pending[0], state->probe_intc_pending[1],
++                      state->probe_intc_pending[2], state->probe_intc_masks[0],
++                      state->probe_intc_masks[1], state->probe_intc_masks[2],
++                      status[0], status[1], status[2], status[0] != 0);
++        memcpy(state->probe_intc_logged_status, status, sizeof(status));
++        state->probe_intc_logged_level = status[0] != 0;
++    }
++    if (state->cpu_irq) {
++        qemu_set_irq(state->cpu_irq, status[0] != 0);
++    }
++}
++
++static void db2020_timer_reschedule(DB2020K800iMachineState *state)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t deadline = -1;
++    unsigned channel;
++
++    if (!state->irq_timer) {
++        return;
++    }
++    db2020_timer_sync(state, now);
++    db2020_second_timer_sync(state, now);
++    for (channel = 0; channel < DB2020_TIMER_CHANNELS; channel++) {
++        uint64_t period, remaining;
++        __uint128_t delay;
++
++        if (!(state->timer_control & (1u << channel)) ||
++            !state->timer_load_written[channel]) {
++            continue;
++        }
++        period = (uint64_t)state->timer_load[channel] + 1;
++        remaining = period - state->timer_counter[channel];
++        delay = (__uint128_t)remaining * NANOSECONDS_PER_SECOND;
++        if (delay > state->timer_fraction[channel]) {
++            delay -= state->timer_fraction[channel];
++        } else {
++            delay = 0;
++        }
++        delay = (delay + DB2020_TIMER_HZ - 1) / DB2020_TIMER_HZ;
++        if (deadline < 0 || now + (int64_t)delay < deadline) {
++            deadline = now + (int64_t)delay;
++        }
++    }
++    for (channel = 0; channel < DB2020_TIMER_CHANNELS; channel++) {
++        uint64_t period, remaining;
++        __uint128_t delay;
++
++        if (!(state->probe_f90b_control & (1u << channel)) ||
++            !state->probe_f90b_load_written[channel]) {
++            continue;
++        }
++        period = (uint64_t)state->probe_f90b_load[channel] + 1;
++        remaining = period - state->probe_f90b_counter[channel];
++        delay = (__uint128_t)remaining * NANOSECONDS_PER_SECOND;
++        if (delay > state->probe_f90b_fraction[channel]) {
++            delay -= state->probe_f90b_fraction[channel];
++        } else {
++            delay = 0;
++        }
++        delay = (delay + DB2020_TIMER_HZ - 1) / DB2020_TIMER_HZ;
++        if (deadline < 0 || now + (int64_t)delay < deadline) {
++            deadline = now + (int64_t)delay;
++        }
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: RESCHED now=%" PRId64 " dl=%" PRId64 " ctrl=%" PRIx32 " l0=%" PRIx32 " w0=%d l1=%" PRIx32 " w1=%d`n", now, deadline, state->probe_f90b_control, state->probe_f90b_load[0], (int)state->probe_f90b_load_written[0], state->probe_f90b_load[1], (int)state->probe_f90b_load_written[1]);
++    if (deadline >= 0) {
++        timer_mod(state->irq_timer, deadline);
++    } else {
++        timer_del(state->irq_timer);
++    }
++}
++
++static void db2020_timer_expire(void *opaque)
++{
++    DB2020K800iMachineState *state = opaque;
++
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: TIMEREXP\n");
++    db2020_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    db2020_second_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    db2020_intc_update_irq(state);
++    db2020_timer_reschedule(state);
++}
++
++static void db2020_intc_ack(DB2020K800iMachineState *state, unsigned bank,
++                            uint32_t value)
++{
++    unsigned line;
++
++    if (value == 2) {
++        state->probe_intc_pending[bank] = 0;
++        state->probe_intc_selected_valid[bank] = false;
++    } else {
++        if (state->probe_intc_selected_valid[bank]) {
++            line = state->probe_intc_selected_line[bank];
++        } else {
++            uint32_t status = state->probe_intc_status[bank];
++
++            for (line = DB2020_PROBE_INTC_LINES - 1;
++                 line > 0 && !(status & (1u << line)); line--) {
++            }
++            if (!(status & (1u << line))) {
++                return;
++            }
++        }
++        state->probe_intc_pending[bank] &= ~(1u << line);
++        state->probe_intc_selected_valid[bank] = false;
++    }
++    db2020_intc_update_irq(state);
++}
++
++static uint32_t db2020_intc_read_select(DB2020K800iMachineState *state,
++                                        unsigned bank)
++{
++    uint32_t status;
++    unsigned line;
++
++    db2020_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    db2020_second_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    db2020_intc_update_irq(state);
++    if (state->probe_intc_selected_valid[bank]) {
++        return state->probe_intc_selected_line[bank];
++    }
++    status = state->probe_intc_status[bank];
++    if (!status) {
++        return 0;
++    }
++    for (line = DB2020_PROBE_INTC_LINES - 1;
++         line > 0 && !(status & (1u << line)); line--) {
++    }
++    state->probe_intc_selected_line[bank] = line;
++    state->probe_intc_selected_valid[bank] = true;
++    return line;
++}
++
+ static bool db2020_probe_intc_access(DB2020K800iMachineState *state,
+                                     hwaddr addr, uint64_t *value,
+                                     unsigned size, bool write)
+@@ -217,17 +782,47 @@ static bool db2020_probe_intc_access(DB2020K800iMachineState *state,
+         return false;
+     }
+     switch (reg) {
++    case DB2020_PROBE_INTC_STATUS:
++        if (write) {
++            state->probe_intc_pending[bank] &= *value;
++            state->probe_intc_selected_valid[bank] = false;
++            db2020_intc_update_irq(state);
++        } else {
++            db2020_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++            db2020_second_timer_sync(state,
++                                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++            db2020_intc_update_irq(state);
++            *value = state->probe_intc_status[bank];
++        }
++        break;
+     case DB2020_PROBE_INTC_MIR:
+         if (write) {
+             state->probe_intc_masks[bank] = *value;
++            db2020_intc_update_irq(state);
+         } else {
+             *value = state->probe_intc_masks[bank];
+         }
+         break;
+-    case DB2020_PROBE_INTC_CONTROL:
++    case DB2020_PROBE_INTC_SELECT:
++        if (write) {
++            return false;
++        }
++        *value = db2020_intc_read_select(state, bank);
++        break;
++    case DB2020_PROBE_INTC_ACK:
+         if (!write || (*value != 1 && *value != 2)) {
+             return false;
+         }
++        db2020_intc_ack(state, bank, *value);
++        break;
++    case DB2020_PROBE_INTC_AUX:
++        if (write) {
++            state->probe_intc_aux[bank] = *value;
++            state->probe_intc_pending[bank] |= *value;
++            db2020_intc_update_irq(state);
++        } else {
++            *value = state->probe_intc_aux[bank];
++        }
+         break;
+     default: {
+         if (reg < DB2020_PROBE_INTC_ILR_BASE || reg % 4 ||
+@@ -295,264 +890,2055 @@ static bool db2020_probe_dma_access(DB2020K800iMachineState *state,
+     return true;
+ }
+ 
+-static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+-                                       uint64_t *value, unsigned size,
+-                                       MemTxAttrs attrs)
++static bool db2020_probe_f905005e_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
+ {
+-    DB2020K800iMachineState *state = opaque;
+-    DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+-    uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
+-
+-    if (db2020_probe_intc_access(state, addr, value, size, false) ||
+-        db2020_probe_dma_access(state, addr, value, size, false)) {
+-        return MEMTX_OK;
++    if (!state->probe_f905005e_write || addr != DB2020_PROBE_F905005E_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (syscon) {
+-        *value = *syscon;
+-        if (addr == DB2020_PROBE_PLL_ADDR && (*value & DB2020_PROBE_PLL_ENABLE) &&
+-            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= state->probe_pll_ready_ns) {
+-            *value |= DB2020_PROBE_PLL_LOCK;
++    if (write) {
++        if (*value != 2) {
++            return false;
+         }
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: SYSCON read addr=0x%08" PRIx64
+-                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
+-                      size, *value);
+-        return MEMTX_OK;
++        state->probe_f905005e_value = *value;
++    } else {
++        *value = state->probe_f905005e_value;
+     }
+-    if (word && word->written) {
+-        *value = word->value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
+-                      size, *value);
+-        return MEMTX_OK;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f905005e %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f905004c_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f905004c_enabled || addr != DB2020_PROBE_F905004C_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (state->probe_reg_enabled && addr == DB2020_PROBE_REG_ADDR && size == 4) {
+-        *value = state->probe_reg_value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx32 "\n", (uint64_t)addr,
+-                      size, state->probe_reg_value);
+-        return MEMTX_OK;
++    if (write) {
++        if (!state->probe_rtc_clock || *value > UINT8_MAX) {
++            return false;
++        }
++        state->probe_f905004c_value = *value;
++    } else {
++        *value = state->probe_f905004c_value;
+     }
+-    if (state->probe_write_latch && state->probe_write_valid &&
+-        addr == DB2020_PROBE_WRITE_ADDR && size == 4) {
+-        *value = state->probe_write_value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
+-                      size, *value);
+-        return MEMTX_OK;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f905004c %s value=0x%04" PRIx64
++                  "\n", write ? "write" : "read", *value);
++    return true;
++}
++
++static bool db2020_probe_f905004a_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f905004a_enabled || addr != DB2020_PROBE_F905004A_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (state->probe_bank_map_enabled && addr == DB2020_PROBE_BANK_MAP_ADDR &&
+-        size == 4) {
+-        *value = state->probe_bank_map_value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
+-                      size, *value);
+-        return MEMTX_OK;
++    if (write) {
++        if (!state->probe_rtc_clock || *value > UINT8_MAX) {
++            return false;
++        }
++        state->probe_f905004a_value = *value;
++    } else {
++        *value = state->probe_f905004a_value;
+     }
+-    if (size == 2 &&
+-        ((state->probe_halfword_enabled && addr == DB2020_PROBE_HALFWORD_ADDR) ||
+-         (state->probe_power_enabled && addr == DB2020_PROBE_POWER_ADDR))) {
+-        *value = addr == DB2020_PROBE_POWER_ADDR ? state->probe_power_value :
+-                                                 state->probe_halfword_value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
+-                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
+-                      size, *value);
+-        return MEMTX_OK;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f905004a %s value=0x%04" PRIx64
++                  "\n", write ? "write" : "read", *value);
++    return true;
++}
++
++static bool db2020_probe_f9050020_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f9050020_enabled || addr != DB2020_PROBE_F9050020_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (db2020_empty_cs(state, addr, size)) {
+-        *value = UINT64_MAX >> (64 - size * 8);
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: empty CS read addr=0x%08" PRIx64
+-                      " size=%u value=0x%" PRIx64 "\n", (uint64_t)addr,
+-                      size, *value);
+-        return MEMTX_OK;
++    if (write) {
++        /* R8BF003 clears and sets bit 7 around the alarm-byte writes. */
++        if (*value != 0 && (!state->probe_rtc_clock || *value != BIT(7))) {
++            return false;
++        }
++        state->probe_f9050020_value = *value;
++    } else {
++        *value = state->probe_f9050020_value;
+     }
+-    qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped read addr=0x%08" PRIx64
+-                  " size=%u\n", (uint64_t)addr, size);
+-    *value = 0;
+-    return MEMTX_DECODE_ERROR;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050020 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
+ }
+ 
+-static bool db2020_probe_watchdog_write(DB2020K800iMachineState *state,
+-                                       hwaddr addr, uint64_t value, unsigned size)
++static bool db2020_probe_f9050014_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
+ {
+-    if (!state->probe_watchdog_key) {
++    if (!state->probe_f9050014_enabled || addr != DB2020_PROBE_F9050014_ADDR ||
++        size != 2) {
+         return false;
+     }
+-    for (unsigned index = 0; index < ARRAY_SIZE(db2020_watchdog_probe_key);
+-         index++) {
+-        if (addr != db2020_watchdog_probe_key[index].addr) {
+-            continue;
+-        }
+-        if (size != 4 || value != db2020_watchdog_probe_key[index].value ||
+-            (index != 0 && index != state->probe_watchdog_step)) {
+-            state->probe_watchdog_step = 0;
++    if (write) {
++        if (*value != 0x20) {
+             return false;
+         }
+-        state->probe_watchdog_step =
+-            (index + 1) % ARRAY_SIZE(db2020_watchdog_probe_key);
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: watchdog probe key %u addr=0x%08"
+-                      PRIx64 " size=%u value=0x%02" PRIx64 "\n", index + 1,
+-                      (uint64_t)addr, size, value);
+-        return true;
++        state->probe_f9050014_value = *value;
++    } else {
++        *value = state->probe_f9050014_value;
+     }
+-    return false;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050014 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
+ }
+ 
+-static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
+-                                        uint64_t value, unsigned size,
+-                                        MemTxAttrs attrs)
++static bool db2020_probe_f905001c_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
+ {
+-    DB2020K800iMachineState *state = opaque;
+-    DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
+-    uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
++    if (!state->probe_f905001c_enabled || addr != DB2020_PROBE_F905001C_ADDR ||
++        size != 2 || write) {
++        return false;
++    }
++    *value = state->probe_f905001c_value;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f905001c read value=0x%04" PRIx64
++                  "\n", *value);
++    return true;
++}
+ 
+-    if (db2020_probe_intc_access(state, addr, &value, size, true) ||
+-        db2020_probe_dma_access(state, addr, &value, size, true) ||
+-        db2020_probe_watchdog_write(state, addr, value, size)) {
+-        return MEMTX_OK;
++static bool db2020_probe_f9050018_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f9050018_enabled || addr != DB2020_PROBE_F9050018_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (syscon) {
+-        if (addr == DB2020_PROBE_PLL_ADDR) {
+-            value &= ~DB2020_PROBE_PLL_LOCK;
+-            if (!(value & DB2020_PROBE_PLL_ENABLE)) {
+-                state->probe_pll_ready_ns = 0;
+-            } else if (!(*syscon & DB2020_PROBE_PLL_ENABLE)) {
+-                state->probe_pll_ready_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+-                                           DB2020_PROBE_PLL_DELAY_NS;
+-            }
++    if (write) {
++        if (*value != 0 &&
++            (!state->probe_rtc_clock ||
++             ((*value ^ state->probe_f9050018_value) & ~(BIT(2) | BIT(5))))) {
++            return false;
+         }
+-        *syscon = value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: SYSCON write addr=0x%08" PRIx64
+-                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
+-                      size, value);
+-        return MEMTX_OK;
++        state->probe_f9050018_value = *value;
++    } else {
++        *value = state->probe_f9050018_value;
+     }
+-    if (word) {
+-        word->value = value;
+-        word->written = true;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050018 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f905005c_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    if (!state->probe_f905005c_enabled ||
++        addr != DB2020_PROBE_F905005C_ADDR || size != 2) {
++        return false;
+     }
+-    if (state->probe_reg_latch && addr == DB2020_PROBE_REG_ADDR && size == 4) {
+-        state->probe_reg_value = value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++    if (write) {
++        if (*value != 0) {
++            return false;
++        }
++        state->probe_f905005c_value = *value;
++    } else {
++        *value = state->probe_f905005c_value;
+     }
+-    if (state->probe_write_latch && addr == DB2020_PROBE_WRITE_ADDR &&
+-        size == 4 && (state->probe_write_valid || value == DB2020_PROBE_WRITE_VALUE)) {
+-        state->probe_write_value = value;
+-        state->probe_write_valid = true;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f905005c %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f9050016_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f9050016_enabled || addr != DB2020_PROBE_F9050016_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (state->probe_early_write && addr == DB2020_PROBE_WRITE_ADDR &&
+-        size == 4 && value == DB2020_PROBE_WRITE_VALUE) {
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+-                      " size=%u value=0x%" PRIx64 " (no side effects)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++    if (write) {
++        if (!state->probe_rtc_clock ||
++            ((*value ^ state->probe_f9050016_value) & ~(BIT(5) | BIT(7)))) {
++            return false;
++        }
++        state->probe_f9050016_value = *value;
++    } else {
++        *value = state->probe_f9050016_value;
+     }
+-    if (state->probe_bank_map_enabled && addr == DB2020_PROBE_BANK_MAP_ADDR &&
+-        size == 4) {
+-        state->probe_bank_map_value = value;
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+-                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050016 %s value=0x%04" PRIx64
++                  "\n", write ? "write" : "read", *value);
++    return true;
++}
++
++static bool db2020_probe_f9050010_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f9050010_enabled || addr != DB2020_PROBE_F9050010_ADDR ||
++        size != 2) {
++        return false;
+     }
+-    if (size == 2 &&
+-        ((state->probe_halfword_enabled && addr == DB2020_PROBE_HALFWORD_ADDR) ||
+-         (state->probe_power_enabled && addr == DB2020_PROBE_POWER_ADDR))) {
+-        if (addr == DB2020_PROBE_POWER_ADDR) {
+-            state->probe_power_value = value;
++    if (write) {
++        if (!state->probe_rtc_clock || *value > 99) {
++            return false;
++        }
++        state->probe_f9050010_value = *value;
++    } else {
++        *value = state->probe_f9050010_value;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050010 %s value=0x%04" PRIx64
++                  "\n", write ? "write" : "read", *value);
++    return true;
++}
++
++static bool db2020_probe_f9050012_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f9050012_enabled || addr != DB2020_PROBE_F9050012_ADDR ||
++        size != 2) {
++        return false;
++    }
++    if (write) {
++        if (!state->probe_rtc_clock || *value > 99) {
++            return false;
++        }
++        state->probe_f9050012_value = *value;
++    } else {
++        *value = state->probe_f9050012_value;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050012 %s value=0x%04" PRIx64
++                  "\n", write ? "write" : "read", *value);
++    return true;
++}
++
++static bool db2020_probe_f9050056_access(DB2020K800iMachineState *state,
++                                        hwaddr addr, uint64_t *value,
++                                        unsigned size, bool write)
++{
++    if (!state->probe_f9050056_enabled || addr != DB2020_PROBE_F9050056_ADDR ||
++        size != 2) {
++        return false;
++    }
++    if (write) {
++        if (*value != 0x35 && *value != 0xca) {
++            return false;
++        }
++        state->probe_f9050056_value = *value;
++    } else {
++        *value = state->probe_f9050056_value;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050056 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_data_uart_control_access(
++    DB2020K800iMachineState *state, hwaddr addr, uint64_t *value,
++    unsigned size, bool write)
++{
++    hwaddr base = 0;
++    int port = -1;
++    unsigned offset;
++    uint16_t *reg;
++
++    if (!state->probe_fb06000c_enabled || size != 2 || (addr & 1)) {
++        return false;
++    }
++    for (unsigned index = 0; index < ARRAY_SIZE(db2020_uart_probe_bases);
++         index++) {
++        hwaddr candidate = db2020_uart_probe_bases[index];
++
++        if (addr >= candidate + DB2020_PROBE_UART_INIT_FIRST &&
++            addr <= candidate + DB2020_PROBE_UART_INIT_LAST) {
++            base = candidate;
++            port = index;
++            break;
++        }
++    }
++    if (port < 0) {
++        return false;
++    }
++    offset = addr - base;
++    switch (offset) {
++    case DB2020_PROBE_UART_MODE_OFFSET:
++        reg = &state->probe_fb06000a_value[port];
++        break;
++    case DB2020_PROBE_UART_CONTROL_OFFSET:
++        reg = &state->probe_fb06000c_value[port];
++        break;
++    case DB2020_PROBE_UART_MASK_OFFSET:
++        reg = &state->probe_fb060012_value[port];
++        break;
++    case DB2020_UART0_LINE_STATUS_OFFSET:
++        if (port == 0 || write) {
++            return false;
++        }
++        /* The auxiliary probe has no queued transmit data. */
++        *value = DB2020_UART0_TX_IDLE;
++        return true;
++    case 0x04:
++    case 0x06:
++    case 0x08:
++    case 0x16:
++    case 0x18:
++    case 0x1a:
++    case 0x1c:
++    case 0x1e:
++    case 0x20:
++    case 0x22:
++    case 0x24:
++    case 0x26:
++        if (port == 0) {
++            return false;
++        }
++        /* Halfword configuration writes from the R8BF003 UART initializer. */
++        reg = &state->probe_uart_init[port][offset / 2];
++        break;
++    default:
++        return false;
++    }
++    if (write) {
++        if (offset == DB2020_PROBE_UART_MODE_OFFSET &&
++            *value != 7 && *value != 0x100 && *value != 0x102 &&
++            (port == 0 || *value != 0)) {
++            return false;
++        }
++        if (offset == DB2020_PROBE_UART_MASK_OFFSET && (*value & ~0x1fff)) {
++            return false;
++        }
++        if (offset == DB2020_PROBE_UART_CONTROL_OFFSET && *value != *reg &&
++            (port == 0 || (*value != 0x1801 &&
++             ((*value ^ *reg) & ~DB2020_UART_CONTROL_FLOW_MASK)))) {
++            return false;
++        }
++        *reg = *value;
++    } else {
++        *value = *reg;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: data UART %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_fc0400_access(DB2020K800iMachineState *state,
++                                       hwaddr addr, uint64_t *value,
++                                       unsigned size, bool write)
++{
++    unsigned offset;
++    bool allowed = false;
++
++    if (!state->probe_fc0400_enabled || size != 1 ||
++        addr < DB2020_PROBE_FC0400_BASE ||
++        addr >= DB2020_PROBE_FC0400_BASE + DB2020_PROBE_FC0400_SIZE) {
++        return false;
++    }
++    offset = addr - DB2020_PROBE_FC0400_BASE;
++    for (unsigned index = 0;
++         index < ARRAY_SIZE(db2020_fc0400_probe_offsets); index++) {
++        if (offset == db2020_fc0400_probe_offsets[index]) {
++            allowed = true;
++            break;
++        }
++    }
++    if (!allowed) {
++        return false;
++    }
++    if (write) {
++        state->probe_fc0400_values[offset] = *value;
++    } else {
++        *value = state->probe_fc0400_values[offset];
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: fc0400 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%02" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f9010000_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    hwaddr offset;
++    unsigned channel, index;
++
++    if (!state->probe_f9010000_enabled || size != 4 ||
++        addr < DB2020_PROBE_F9010000_ADDR ||
++        addr >= DB2020_PROBE_F9010000_ADDR + 0x34) {
++        return false;
++    }
++    offset = addr - DB2020_PROBE_F9010000_ADDR;
++    if (offset % 4) {
++        return false;
++    }
++    index = offset / 4;
++    db2020_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    switch (offset) {
++    case 0x00:
++        if (write) {
++            state->timer_control = *value;
++            for (channel = 0; channel < DB2020_TIMER_CHANNELS; channel++) {
++                if (!(state->timer_control & (1u << channel))) {
++                    state->timer_counter[channel] = 0;
++                    state->timer_fraction[channel] = 0;
++                }
++            }
+         } else {
+-            state->probe_halfword_value = value;
++            *value = state->timer_control & 0x3;
+         }
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
+-                      " size=%u value=0x%04" PRIx64 " (latch only)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++        break;
++    case 0x04:
++    case 0x08:
++        channel = (offset - 0x04) / 4;
++        if (write) {
++            state->timer_load[channel] = *value;
++            state->timer_load_written[channel] = true;
++            state->timer_counter[channel] = 0;
++            state->timer_fraction[channel] = 0;
++            state->probe_intc_pending[1] &= ~(1u << (25 + channel));
++        } else {
++            *value = state->timer_load[channel];
++        }
++        break;
++    case 0x1c:
++        if (write) {
++            return false;
++        }
++        *value = state->timer_counter[0];
++        break;
++    case 0x10:
++    case 0x14:
++    case 0x24:
++    case 0x2c:
++    case 0x30:
++        if (write) {
++            state->probe_f9010000_values[index] = *value;
++            if (offset == 0x30) {
++                state->probe_f901_reset_30_zero = *value == 0;
++            } else if (offset == 0x2c && *value == 0 &&
++                       state->probe_f901_reset_30_zero) {
++                state->probe_f901_reset_armed = true;
++                state->probe_f901_reset_30_zero = false;
++            } else if (offset == 0x14 && (*value & 1) &&
++                       state->probe_f901_reset_armed) {
++                state->probe_f901_reset_armed = false;
++                qemu_log_mask(LOG_UNIMP,
++                              "db2020-k800i: forced reset via f9010014\n");
++                qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++            }
++        } else {
++            *value = state->probe_f9010000_values[index];
++        }
++        break;
++    default:
++        return false;
+     }
+-    if (db2020_empty_cs(state, addr, size)) {
+-        qemu_log_mask(LOG_UNIMP, "db2020-k800i: empty CS write addr=0x%08" PRIx64
+-                      " size=%u value=0x%" PRIx64 " (ignored)\n",
+-                      (uint64_t)addr, size, value);
+-        return MEMTX_OK;
++    db2020_timer_reschedule(state);
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9010000 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f90b0000_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    hwaddr offset;
++    unsigned channel, index;
++
++    if (!state->probe_f90b0000_enabled || size != 4 ||
++        addr < DB2020_PROBE_F90B0000_ADDR ||
++        addr >= DB2020_PROBE_F90B0000_ADDR + 4 * ARRAY_SIZE(state->probe_f90b0000_values)) {
++        return false;
++    }
++    offset = addr - DB2020_PROBE_F90B0000_ADDR;
++    if (offset % 4) {
++        return false;
++    }
++    index = offset / 4;
++    db2020_second_timer_sync(state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    switch (offset) {
++    case 0x00:
++        if (write) {
++            state->probe_f90b_control = *value;
++            for (channel = 0; channel < DB2020_TIMER_CHANNELS; channel++) {
++                if (!(state->probe_f90b_control & (1u << channel))) {
++                    state->probe_f90b_counter[channel] = 0;
++                    state->probe_f90b_fraction[channel] = 0;
++                }
++            }
++        } else {
++            *value = state->probe_f90b_control & 0x3;
++        }
++        break;
++    case 0x04:
++    case 0x08:
++        channel = (offset - 0x04) / 4;
++        if (write) {
++            state->probe_f90b_load[channel] = *value;
++            state->probe_f90b_load_written[channel] = true;
++            state->probe_f90b_counter[channel] = 0;
++            state->probe_f90b_fraction[channel] = 0;
++            if (channel == 0) {
++                state->probe_intc_pending[1] &= ~(1u << 26);
++            }
++        } else {
++            *value = state->probe_f90b_load[channel];
++        }
++        break;
++    case 0x1c:
++    case 0x20:
++        channel = (offset - 0x1c) / 4;
++        if (write) {
++            return false;
++        }
++        *value = state->probe_f90b_counter[channel];
++        break;
++    default:
++        if (write) {
++            state->probe_f90b0000_values[index] = *value;
++        } else {
++            *value = state->probe_f90b0000_values[index];
++        }
++        break;
++    }
++    if (write) {
++        db2020_timer_reschedule(state);
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f90b0000 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f9050000_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    if (!state->probe_f9050000_enabled ||
++        addr != DB2020_PROBE_F9050000_ADDR || size != 2) {
++        return false;
++    }
++    if (write) {
++        if (*value != 0) {
++            return false;
++        }
++        state->probe_f9050000_value = *value;
++    } else {
++        *value = state->probe_f9050000_value;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9050000 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f905000e_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    if (!state->probe_f905000e_enabled ||
++        addr != DB2020_PROBE_F905000E_ADDR || size != 2) {
++        return false;
++    }
++    if (write) {
++        if (*value != 0 && (!state->probe_rtc_clock || *value > 31)) {
++            return false;
++        }
++        state->probe_f905000e_value = *value;
++    } else {
++        *value = state->probe_f905000e_value;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f905000e %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_rtc_retained_access(DB2020K800iMachineState *state,
++                                            hwaddr addr, uint64_t *value,
++                                            unsigned size, bool write)
++{
++    uint32_t word = write ? *value : 0;
++
++    /* R8BF003 uses the even halfwords for its alarm fields. */
++    if (!state->probe_rtc_clock || addr < 0xf905002a || addr > 0xf905003a ||
++        (addr & 1) || size != 2 ||
++        dbrtr_access(&state->probe_rtc_retained, addr, size, write, &word)) {
++        return false;
++    }
++    *value = word;
++    return true;
++}
++
++static bool db2020_probe_rtc_clock_access(DB2020K800iMachineState *state,
++                                         unsigned offset, uint64_t *value,
++                                         bool write)
++{
++    static const unsigned units[] = { 1, 60, 3600 };
++    static const unsigned limits[] = { 60, 60, 24 };
++    unsigned index = (offset - 4) / 2;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t elapsed = (now - state->probe_rtc_epoch_ns) /
++                       NANOSECONDS_PER_SECOND;
++    unsigned seconds = (state->probe_rtc_seconds + elapsed) % 86400;
++    unsigned current = (seconds / units[index]) % limits[index];
++
++    if (write) {
++        if (*value >= limits[index]) {
++            return false;
++        }
++        state->probe_rtc_seconds = seconds - current * units[index] +
++                                   *value * units[index];
++        state->probe_rtc_epoch_ns = now;
++    } else {
++        *value = current;
++    }
++    return true;
++}
++
++static bool db2020_probe_f905_low_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    unsigned offset;
++    bool allowed = false;
++
++    if (size != 2 || addr < DB2020_PROBE_F905_LOW_BASE ||
++        addr >= DB2020_PROBE_F905_LOW_BASE + DB2020_PROBE_F905_LOW_SIZE) {
++        return false;
++    }
++    offset = addr - DB2020_PROBE_F905_LOW_BASE;
++    if (state->probe_rtc_clock && (offset == 4 || offset == 6 || offset == 8)) {
++        return db2020_probe_rtc_clock_access(state, offset, value, write);
++    }
++    if (!state->probe_f905_low_enabled) {
++        return false;
++    }
++    for (unsigned index = 0;
++         index < ARRAY_SIZE(db2020_f905_low_probe_offsets); index++) {
++        if (offset == db2020_f905_low_probe_offsets[index]) {
++            allowed = true;
++            break;
++        }
++    }
++    if (!allowed) {
++        return false;
++    }
++    if (write) {
++        if (*value != 0 && (offset != 0x0c || !state->probe_rtc_clock || *value > 12)) {
++            return false;
++        }
++        state->probe_f905_low_values[offset / 2] = *value;
++    } else {
++        *value = state->probe_f905_low_values[offset / 2];
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f90500%02x %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", offset,
++                  write ? "write" : "read", (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f904_low_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    hwaddr offset;
++    uint16_t *regs;
++
++    if (!state->probe_f904_low_enabled || size != 2) {
++        return false;
++    }
++    if (addr >= DB2020_PROBE_F907_BASE) {
++        offset = addr - DB2020_PROBE_F907_BASE;
++        regs = state->probe_f907_values;
++    } else {
++        offset = addr - DB2020_PROBE_F904_BASE;
++        regs = state->probe_f904_values;
++    }
++    if (offset >= DB2020_PROBE_F904_SIZE || (offset & 1)) {
++        return false;
++    }
++    if (offset == 6) {
++        if (write) {
++            return false;
++        }
++        /* Idle bus, with no completed transaction to report. */
++        *value = 0xf8;
++    } else if (write) {
++        if (offset != 2) {
++            regs[offset / 2] = *value;
++        }
++    } else if (offset == 2) {
++        *value = BIT(3);
++    } else {
++        *value = regs[offset / 2];
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: I2C probe %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n",
++                  write ? "write" : "read", (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_probe_f9000000_access(DB2020K800iMachineState *state,
++                                         hwaddr addr, uint64_t *value,
++                                         unsigned size, bool write)
++{
++    unsigned offset;
++    bool allowed = false;
++
++    if (!state->probe_f9000000_enabled || size != 2 ||
++        addr < DB2020_PROBE_F9000000_BASE ||
++        addr >= DB2020_PROBE_F9000000_BASE + DB2020_PROBE_F9000000_SIZE) {
++        return false;
++    }
++    offset = addr - DB2020_PROBE_F9000000_BASE;
++    for (unsigned index = 0;
++         index < ARRAY_SIZE(db2020_f9000000_probe_offsets); index++) {
++        if (offset == db2020_f9000000_probe_offsets[index]) {
++            allowed = true;
++            break;
++        }
++    }
++    if (!allowed) {
++        return false;
++    }
++    if (write) {
++        state->probe_f9000000_values[offset] = *value;
++    } else {
++        *value = state->probe_f9000000_values[offset];
++        if (offset == 0 && !(state->probe_f9000000_values[2] & 1)) {
++            *value |= 1;
++        }
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: f9000000 %s addr=0x%08" PRIx64
++                  " size=%u value=0x%04" PRIx64 "\n", write ? "write" : "read",
++                  (uint64_t)addr, size, *value);
++    return true;
++}
++
++static bool db2020_keypad_access(DB2020K800iMachineState *state,
++                               hwaddr addr, uint64_t *value,
++                               unsigned size, bool write)
++{
++    if (size != 4) {
++        return false;
++    }
++    if (addr == DB2020_KEYPAD_CONTROL_ADDR) {
++        if (write) {
++            state->keypad_control = *value & DB2020_KEYPAD_CONTROL_MASK;
++        } else {
++            *value = state->keypad_control | DB2020_KEYPAD_IDLE_ROWS;
++        }
++        return true;
++    }
++    if (!write && addr == DB2020_KEYPAD_SCAN_ADDR) {
++        *value = DB2020_KEYPAD_IDLE_SCAN;
++        return true;
++    }
++    return false;
++}
++
++static bool db2020_probe_fa_access(DB2020K800iMachineState *state,
++                                  hwaddr addr, uint64_t *value,
++                                  unsigned size, bool write)
++{
++    if (!state->probe_fa_enabled) {
++        return false;
++    }
++    if (size == 4 && addr == DB2020_PROBE_FA_PREPARE_ADDR) {
++        /* Startup issues the prepare command with no peer traffic yet. */
++        return write && *value == 1;
++    }
++    if (size == 4 && addr == DB2020_PROBE_FA_MASK_ADDR) {
++        if (write) {
++            state->probe_fa_mask = *value;
++        } else {
++            *value = state->probe_fa_mask;
++        }
++        return true;
++    }
++    if (!write && size == 4 && addr == DB2020_PROBE_FA_PENDING_ADDR) {
++        *value = 0;
++        return true;
++    }
++    if (size != 2 || addr < DB2020_PROBE_FA_CONTROL_BASE ||
++        addr > DB2020_PROBE_FA_CONTROL_BASE + 0x3e) {
++        return false;
++    }
++    for (unsigned index = 0; index < ARRAY_SIZE(db2020_fa_probe_control_offsets);
++         index++) {
++        if (addr == DB2020_PROBE_FA_CONTROL_BASE +
++                    db2020_fa_probe_control_offsets[index]) {
++            if (write) {
++                state->probe_fa_control[index] = *value;
++            } else {
++                *value = state->probe_fa_control[index];
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool db2020_probe_hash_access(DB2020K800iMachineState *state,
++                                    hwaddr addr, uint64_t *value,
++                                    unsigned size, bool write)
++{
++    hwaddr offset = addr - DB2020_PROBE_HASH_BASE;
++    uint32_t word = write ? *value : 0;
++    const uint32_t chip_id_seed = (DB2020_PROBE_CHIP_ID << 16) |
++                                  DB2020_PROBE_CHIP_ID;
++    const char *error;
++
++    if (!state->probe_hash || size != 4 || offset > 0x28 || (offset & 3)) {
++        return false;
++    }
++    error = dbhash_word_access(&state->probe_hash_state, offset, write, &word,
++                               chip_id_seed, false);
++    if (error) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: hash register 0x%08" PRIx64
++                      " value=0x%08" PRIx32 ": %s\n", (uint64_t)addr,
++                      word, error);
++        return false;
++    }
++    *value = word;
++    return true;
++}
++
++static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
++                                       uint64_t *value, unsigned size,
++                                       MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
++    uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
++
++    if (db2020_probe_fc0400_access(state, addr, value, size, false) ||
++        db2020_probe_f9000000_access(state, addr, value, size, false) ||
++        db2020_probe_f9010000_access(state, addr, value, size, false) ||
++        db2020_probe_f90b0000_access(state, addr, value, size, false) ||
++        db2020_probe_f904_low_access(state, addr, value, size, false) ||
++        db2020_probe_f905_low_access(state, addr, value, size, false) ||
++        db2020_probe_f905000e_access(state, addr, value, size, false) ||
++        db2020_probe_f9050000_access(state, addr, value, size, false) ||
++        db2020_probe_data_uart_control_access(state, addr, value, size, false) ||
++        db2020_probe_f9050056_access(state, addr, value, size, false) ||
++        db2020_probe_f905005c_access(state, addr, value, size, false) ||
++        db2020_probe_f9050012_access(state, addr, value, size, false) ||
++        db2020_probe_f9050010_access(state, addr, value, size, false) ||
++        db2020_probe_f9050016_access(state, addr, value, size, false) ||
++        db2020_probe_f9050018_access(state, addr, value, size, false) ||
++        db2020_probe_f905001c_access(state, addr, value, size, false) ||
++        db2020_probe_f9050014_access(state, addr, value, size, false) ||
++        db2020_probe_rtc_retained_access(state, addr, value, size, false) ||
++        db2020_probe_f9050020_access(state, addr, value, size, false) ||
++        db2020_probe_f905004a_access(state, addr, value, size, false) ||
++        db2020_probe_f905004c_access(state, addr, value, size, false) ||
++        db2020_probe_f905005e_access(state, addr, value, size, false) ||
++        db2020_probe_intc_access(state, addr, value, size, false) ||
++        db2020_keypad_access(state, addr, value, size, false) ||
++        db2020_probe_fa_access(state, addr, value, size, false) ||
++        db2020_probe_hash_access(state, addr, value, size, false) ||
++        db2020_probe_dma_access(state, addr, value, size, false)) {
++        return MEMTX_OK;
++    }
++    if (state->probe_syscon && addr == DB2020_PROBE_CHIP_ID_ADDR && size == 2) {
++        *value = DB2020_PROBE_CHIP_ID;
++        return MEMTX_OK;
++    }
++    if (state->probe_f500_control && addr == DB2020_PROBE_F500_CONTROL_ADDR &&
++        size == 2) {
++        *value = state->probe_f500_control_value;
++        return MEMTX_OK;
++    }
++    if (syscon) {
++        *value = *syscon;
++        if (addr == DB2020_PROBE_PLL_ADDR && (*value & DB2020_PROBE_PLL_ENABLE) &&
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= state->probe_pll_ready_ns) {
++            *value |= DB2020_PROBE_PLL_LOCK;
++        }
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: SYSCON read addr=0x%08" PRIx64
++                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    if (word && word->written) {
++        *value = word->value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    if (state->probe_reg_enabled && addr == DB2020_PROBE_REG_ADDR && size == 4) {
++        *value = state->probe_reg_value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx32 "\n", (uint64_t)addr,
++                      size, state->probe_reg_value);
++        return MEMTX_OK;
++    }
++    if (state->probe_write_latch && state->probe_write_valid &&
++        addr == DB2020_PROBE_WRITE_ADDR && size == 4) {
++        *value = state->probe_write_value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    if (state->probe_bank_map_enabled && addr == DB2020_PROBE_BANK_MAP_ADDR &&
++        size == 4) {
++        *value = state->probe_bank_map_value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    if (size == 2 &&
++        ((state->probe_halfword_enabled && addr == DB2020_PROBE_HALFWORD_ADDR) ||
++         (state->probe_power_enabled && addr == DB2020_PROBE_POWER_ADDR))) {
++        *value = addr == DB2020_PROBE_POWER_ADDR ? state->probe_power_value :
++                                                 state->probe_halfword_value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    if (db2020_empty_cs(state, addr, size)) {
++        *value = UINT64_MAX >> (64 - size * 8);
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: empty CS read addr=0x%08" PRIx64
++                      " size=%u value=0x%" PRIx64 "\n", (uint64_t)addr,
++                      size, *value);
++        return MEMTX_OK;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped read addr=0x%08" PRIx64
++                  " size=%u\n", (uint64_t)addr, size);
++    *value = 0;
++    return MEMTX_DECODE_ERROR;
++}
++
++static bool db2020_probe_watchdog_write(DB2020K800iMachineState *state,
++                                       hwaddr addr, uint64_t value, unsigned size)
++{
++    if (!state->probe_watchdog_key) {
++        return false;
++    }
++    for (unsigned index = 0; index < ARRAY_SIZE(db2020_watchdog_probe_key);
++         index++) {
++        if (addr != db2020_watchdog_probe_key[index].addr) {
++            continue;
++        }
++        if (size != 4 || value != db2020_watchdog_probe_key[index].value ||
++            (index != 0 && index != state->probe_watchdog_step)) {
++            state->probe_watchdog_step = 0;
++            return false;
++        }
++        state->probe_watchdog_step =
++            (index + 1) % ARRAY_SIZE(db2020_watchdog_probe_key);
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: watchdog probe key %u addr=0x%08"
++                      PRIx64 " size=%u value=0x%02" PRIx64 "\n", index + 1,
++                      (uint64_t)addr, size, value);
++        return true;
++    }
++    return false;
++}
++
++static MemTxResult db2020_unmapped_write(void *opaque, hwaddr addr,
++                                        uint64_t value, unsigned size,
++                                        MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    DB2020ProbeWord *word = db2020_probe_word(state, addr, size);
++    uint16_t *syscon = db2020_probe_syscon_reg(state, addr, size);
++
++    if (db2020_probe_watchdog_write(state, addr, value, size) ||
++        db2020_probe_fc0400_access(state, addr, &value, size, true) ||
++        db2020_probe_f9000000_access(state, addr, &value, size, true) ||
++        db2020_probe_f9010000_access(state, addr, &value, size, true) ||
++        db2020_probe_f90b0000_access(state, addr, &value, size, true) ||
++        db2020_probe_f904_low_access(state, addr, &value, size, true) ||
++        db2020_probe_f905_low_access(state, addr, &value, size, true) ||
++        db2020_probe_f905000e_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050000_access(state, addr, &value, size, true) ||
++        db2020_probe_data_uart_control_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050056_access(state, addr, &value, size, true) ||
++        db2020_probe_f905005c_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050018_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050016_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050014_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050010_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050012_access(state, addr, &value, size, true) ||
++        db2020_probe_rtc_retained_access(state, addr, &value, size, true) ||
++        db2020_probe_f9050020_access(state, addr, &value, size, true) ||
++        db2020_probe_f905004a_access(state, addr, &value, size, true) ||
++        db2020_probe_f905004c_access(state, addr, &value, size, true) ||
++        db2020_probe_f905005e_access(state, addr, &value, size, true) ||
++        db2020_probe_intc_access(state, addr, &value, size, true) ||
++        db2020_keypad_access(state, addr, &value, size, true) ||
++        db2020_probe_fa_access(state, addr, &value, size, true) ||
++        db2020_probe_hash_access(state, addr, &value, size, true) ||
++        db2020_probe_dma_access(state, addr, &value, size, true)) {
++        return MEMTX_OK;
++    }
++    if (state->probe_f500_control && addr == DB2020_PROBE_F500_CONTROL_ADDR &&
++        size == 2 && !(value & BIT(10))) {
++        state->probe_f500_control_value = value;
++        return MEMTX_OK;
++    }
++    if (syscon) {
++        if (addr == DB2020_PROBE_PLL_ADDR) {
++            value &= ~DB2020_PROBE_PLL_LOCK;
++            if (!(value & DB2020_PROBE_PLL_ENABLE)) {
++                state->probe_pll_ready_ns = 0;
++            } else if (!(*syscon & DB2020_PROBE_PLL_ENABLE)) {
++                state->probe_pll_ready_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                                           DB2020_PROBE_PLL_DELAY_NS;
++            }
++        }
++        *syscon = value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: SYSCON write addr=0x%08" PRIx64
++                      " size=%u value=0x%04" PRIx64 "\n", (uint64_t)addr,
++                      size, value);
++        return MEMTX_OK;
++    }
++    if (word) {
++        word->value = value;
++        word->written = true;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    if (state->probe_reg_latch && addr == DB2020_PROBE_REG_ADDR && size == 4) {
++        state->probe_reg_value = value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    if (state->probe_write_latch && addr == DB2020_PROBE_WRITE_ADDR &&
++        size == 4 && (state->probe_write_valid || value == DB2020_PROBE_WRITE_VALUE)) {
++        state->probe_write_value = value;
++        state->probe_write_valid = true;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    if (state->probe_early_write && addr == DB2020_PROBE_WRITE_ADDR &&
++        size == 4 && value == DB2020_PROBE_WRITE_VALUE) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%" PRIx64 " (no side effects)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    if (state->probe_bank_map_enabled && addr == DB2020_PROBE_BANK_MAP_ADDR &&
++        size == 4) {
++        state->probe_bank_map_value = value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    if (size == 2 &&
++        ((state->probe_halfword_enabled && addr == DB2020_PROBE_HALFWORD_ADDR) ||
++         (state->probe_power_enabled && addr == DB2020_PROBE_POWER_ADDR))) {
++        if (addr == DB2020_PROBE_POWER_ADDR) {
++            state->probe_power_value = value;
++        } else {
++            state->probe_halfword_value = value;
++        }
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe write addr=0x%08" PRIx64
++                      " size=%u value=0x%04" PRIx64 " (latch only)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    if (db2020_empty_cs(state, addr, size)) {
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: empty CS write addr=0x%08" PRIx64
++                      " size=%u value=0x%" PRIx64 " (ignored)\n",
++                      (uint64_t)addr, size, value);
++        return MEMTX_OK;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped write addr=0x%08" PRIx64
++                  " size=%u value=0x%" PRIx64 " pc=0x%08x lr=0x%08x"
++                  " sp=0x%08x\n", (uint64_t)addr, size, value,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[15] : 0,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[13] : 0);
++    return MEMTX_DECODE_ERROR;
++}
++
++static const MemoryRegionOps db2020_unmapped_ops = {
++    .read_with_attrs = db2020_unmapped_read,
++    .write_with_attrs = db2020_unmapped_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++};
++
++static MemTxResult db2020_probe_gam_read(void *opaque, hwaddr addr,
++                                         uint64_t *value, unsigned size,
++                                         MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    hwaddr offset;
++    uint32_t reg = 0;
++
++    if (!state->probe_gam_enabled) {
++        return MEMTX_DECODE_ERROR;
++    }
++    offset = addr;
++    if (offset > DB2020_PROBE_GAM_SIZE - size) {
++        return MEMTX_DECODE_ERROR;
++    }
++    memcpy(&reg, (const uint8_t *)state->probe_gam_regs + offset, size);
++    if (offset == DB2020_PROBE_GAM_BUSY_OFFSET && size == 4) {
++        reg &= ~0x0cU;
++        state->probe_gam_regs[DB2020_PROBE_GAM_BUSY_OFFSET / 4] = reg;
++    }
++    *value = reg;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: GAM read addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx32 "\n",
++                  (uint64_t)(DB2020_PROBE_GAM_BASE + addr), size,
++                  reg);
++    return MEMTX_OK;
++}
++
++static MemTxResult db2020_probe_gam_write(void *opaque, hwaddr addr,
++                                          uint64_t value, unsigned size,
++                                          MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    hwaddr offset;
++
++    if (!state->probe_gam_enabled) {
++        return MEMTX_DECODE_ERROR;
++    }
++    offset = addr;
++    if (offset > DB2020_PROBE_GAM_SIZE - size) {
++        return MEMTX_DECODE_ERROR;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: GAM write addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n",
++                  (uint64_t)(DB2020_PROBE_GAM_BASE + addr), size,
++                  value);
++    if (offset < sizeof(uint32_t)) {
++        return MEMTX_OK;
++    }
++    memcpy((uint8_t *)state->probe_gam_regs + offset, &value, size);
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps db2020_probe_gam_ops = {
++    .read_with_attrs = db2020_probe_gam_read,
++    .write_with_attrs = db2020_probe_gam_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
++};
++
++static uint8_t *db2020_probe_nand_page(DB2020K800iMachineState *state,
++                                      uint32_t row)
++{
++    if (row >= DB2020_PROBE_NAND_PAGE_COUNT) {
++        return NULL;
++    }
++    return state->probe_nand_pages + row * DB2020_PROBE_NAND_PAGE_STRIDE;
++}
++
++static void db2020_probe_nand_select(DB2020K800iMachineState *state,
++                                      DB2020NandOperation operation)
++{
++    uint32_t address =
++        state->probe_nand_regs[DB2020_PROBE_NAND_ADDRESS_OFFSET / 4];
++
++    state->probe_nand_operation = operation;
++    state->probe_nand_read_status = false;
++    state->probe_nand_row = address >> 8;
++    state->probe_nand_column = state->probe_nand_area + (address & 0xffU);
++}
++
++static void db2020_probe_nand_command(DB2020K800iMachineState *state,
++                                       hwaddr addr, uint8_t command)
++{
++    uint32_t address =
++        state->probe_nand_regs[DB2020_PROBE_NAND_ADDRESS_OFFSET / 4];
++    uint8_t *page;
++
++    switch (command) {
++    case 0x00:
++    case 0x01:
++    case 0x50:
++        state->probe_nand_area = command == 0x50 ?
++            DB2020_PROBE_NAND_PAGE_SIZE : command * 256;
++        if (addr == DB2020_PROBE_NAND_CMD2_OFFSET) {
++            db2020_probe_nand_select(state, DB2020_NAND_READ);
++        }
++        state->probe_nand_read_status = false;
++        break;
++    case 0x90:
++        state->probe_nand_operation = DB2020_NAND_READ_ID;
++        state->probe_nand_column = address & 0xffU;
++        state->probe_nand_read_status = false;
++        break;
++    case 0x80:
++        db2020_probe_nand_select(state, DB2020_NAND_PROGRAM);
++        memset(state->probe_nand_buffer, 0xff, sizeof(state->probe_nand_buffer));
++        break;
++    case 0x8a:
++        if (state->probe_nand_operation == DB2020_NAND_READ) {
++            page = db2020_probe_nand_page(state, state->probe_nand_row);
++            if (page) {
++                memcpy(state->probe_nand_buffer, page,
++                       sizeof(state->probe_nand_buffer));
++            } else {
++                memset(state->probe_nand_buffer, 0xff,
++                       sizeof(state->probe_nand_buffer));
++            }
++            db2020_probe_nand_select(state, DB2020_NAND_PROGRAM);
++        }
++        break;
++    case 0x10:
++        if (state->probe_nand_operation == DB2020_NAND_PROGRAM) {
++            page = db2020_probe_nand_page(state, state->probe_nand_row);
++            state->probe_nand_failed = !page;
++            if (page) {
++                for (unsigned index = 0; index < DB2020_PROBE_NAND_PAGE_STRIDE;
++                     index++) {
++                    page[index] &= state->probe_nand_buffer[index];
++                }
++            }
++            state->probe_nand_operation = DB2020_NAND_IDLE;
++        }
++        break;
++    case 0x60:
++        state->probe_nand_operation = DB2020_NAND_ERASE;
++        state->probe_nand_row = address & ~(DB2020_PROBE_NAND_BLOCK_PAGES - 1);
++        state->probe_nand_read_status = false;
++        break;
++    case 0xd0:
++        if (state->probe_nand_operation == DB2020_NAND_ERASE) {
++            page = db2020_probe_nand_page(state, state->probe_nand_row);
++            state->probe_nand_failed = !page;
++            if (page) {
++                memset(page, 0xff, DB2020_PROBE_NAND_BLOCK_PAGES *
++                       DB2020_PROBE_NAND_PAGE_STRIDE);
++            }
++            state->probe_nand_operation = DB2020_NAND_IDLE;
++        }
++        break;
++    case 0x70:
++        state->probe_nand_read_status = true;
++        break;
++    case 0xff:
++        state->probe_nand_operation = DB2020_NAND_IDLE;
++        state->probe_nand_area = 0;
++        state->probe_nand_read_status = false;
++        state->probe_nand_failed = false;
++        break;
++    }
++}
++
++static uint32_t db2020_probe_nand_read_data(DB2020K800iMachineState *state,
++                                            unsigned size)
++{
++    static const uint8_t nand_id[] = { 0x20, 0x36, 0x00, 0x00 };
++    uint32_t value = 0;
++    const uint8_t *page = NULL;
++
++    if (state->probe_nand_read_status) {
++        return DB2020_PROBE_NAND_STATUS_READY | state->probe_nand_failed;
++    }
++    if (state->probe_nand_operation == DB2020_NAND_READ) {
++        page = db2020_probe_nand_page(state, state->probe_nand_row);
++    }
++    for (unsigned index = 0; index < size; index++) {
++        unsigned column = state->probe_nand_column;
++        uint8_t byte = 0xff;
++
++        if (state->probe_nand_operation == DB2020_NAND_READ_ID) {
++            byte = nand_id[MIN(column, ARRAY_SIZE(nand_id) - 1)];
++        } else if (page && column < DB2020_PROBE_NAND_PAGE_STRIDE) {
++            byte = page[column];
++        }
++        if (column < DB2020_PROBE_NAND_PAGE_STRIDE) {
++            state->probe_nand_column++;
++        }
++        value |= (uint32_t)byte << (8 * index);
++    }
++    return value;
++}
++
++static MemTxResult db2020_probe_nand_read(void *opaque, hwaddr addr,
++                                          uint64_t *value, unsigned size,
++                                          MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    uint32_t reg = 0;
++
++    if (size > sizeof(reg) ||
++        addr > DB2020_PROBE_NAND_SIZE - size) {
++        return MEMTX_DECODE_ERROR;
++    }
++    memcpy(&reg, (const uint8_t *)state->probe_nand_regs + addr, size);
++    if (addr == DB2020_PROBE_NAND_READY_OFFSET) {
++        reg |= 0x1U;
++    } else if (addr == DB2020_PROBE_NAND_FIFO_STATUS_OFFSET) {
++        reg |= BIT(2) | BIT(3);
++    } else if (addr == DB2020_PROBE_NAND_DATA_OFFSET ||
++               addr == DB2020_PROBE_NAND_FIFO_OFFSET) {
++        reg = db2020_probe_nand_read_data(state, size);
++    }
++    *value = reg;
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: NAND read addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx32 " pc=0x%08x lr=0x%08x\n",
++                  (uint64_t)(DB2020_PROBE_NAND_BASE + addr), size, reg,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[15] : 0,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0);
++    return MEMTX_OK;
++}
++
++static MemTxResult db2020_probe_nand_write(void *opaque, hwaddr addr,
++                                           uint64_t value, unsigned size,
++                                           MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++
++    if (size > sizeof(uint32_t) ||
++        addr > DB2020_PROBE_NAND_SIZE - size) {
++        return MEMTX_DECODE_ERROR;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: NAND write addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 " pc=0x%08x lr=0x%08x\n",
++                  (uint64_t)(DB2020_PROBE_NAND_BASE + addr), size, value,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[15] : 0,
++                  current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0);
++    memcpy((uint8_t *)state->probe_nand_regs + addr, &value, size);
++    if (addr == DB2020_PROBE_NAND_CMD2_OFFSET ||
++        addr == DB2020_PROBE_NAND_CMD3_OFFSET) {
++        db2020_probe_nand_command(state, addr, value);
++    } else if (addr == DB2020_PROBE_NAND_COMMAND_OFFSET &&
++               (value == 0x5510 || value == 0x5500)) {
++        state->probe_nand_operation = DB2020_NAND_IDLE;
++        state->probe_nand_area = 0;
++        state->probe_nand_read_status = false;
++    } else if ((addr == DB2020_PROBE_NAND_DATA_OFFSET ||
++                addr == DB2020_PROBE_NAND_FIFO_OFFSET) &&
++               state->probe_nand_operation == DB2020_NAND_PROGRAM) {
++        for (unsigned index = 0; index < size &&
++             state->probe_nand_column < DB2020_PROBE_NAND_PAGE_STRIDE; index++) {
++            state->probe_nand_buffer[state->probe_nand_column++] =
++                value >> (8 * index);
++        }
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps db2020_probe_nand_ops = {
++    .read_with_attrs = db2020_probe_nand_read,
++    .write_with_attrs = db2020_probe_nand_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 4, .unaligned = true },
++};
++
++static MemTxResult db2020_uart0_read(void *opaque, hwaddr addr,
++                                     uint64_t *value, unsigned size,
++                                     MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    unsigned offset = addr;
++    const uint8_t *regs = (const uint8_t *)state->uart0_regs;
++
++    if (size > 8 || offset > DB2020_UART0_SIZE - size) {
++        return MEMTX_DECODE_ERROR;
++    }
++    if (offset == 0x2c &&
++        (state->uart0_status_reads < 32 ||
++         (state->uart0_status_reads && !(state->uart0_status_reads & (state->uart0_status_reads - 1))))) {
++        CPUARMState *env = current_cpu ? &ARM_CPU(current_cpu)->env : NULL;
++
++        if (env) {
++            fprintf(stderr,
++                    "db2020-k800i: uart0 status read #%u PC=0x%08x "
++                    "LR=0x%08x SP=0x%08x R2=0x%08x R4=0x%08x "
++                    "R5=0x%08x R6=0x%08x CPSR=0x%08x thumb=%d\n",
++                    state->uart0_status_reads, env->regs[15],
++                    env->regs[14], env->regs[13], env->regs[2],
++                    env->regs[4], env->regs[5], env->regs[6],
++                    env->uncached_cpsr, env->thumb);
++        } else {
++            fprintf(stderr,
++                    "db2020-k800i: uart0 status read #%u PC=unknown\n",
++                    state->uart0_status_reads);
++        }
++        fflush(stderr);
++    }
++    if (offset == 0x2c) {
++        state->uart0_status_reads++;
++    }
++    if (offset == 0x2c && size == 2) {
++        uint16_t fifo_free = 0x1ff;
++
++        memcpy(value, &fifo_free, sizeof(fifo_free));
++        return MEMTX_OK;
++    }
++    *value = 0;
++    memcpy(value, regs + offset, size);
++    if (offset == DB2020_UART0_LINE_STATUS_OFFSET && size == 2) {
++        /* The diagnostic transmitter consumes each byte immediately. */
++        *value |= DB2020_UART0_TX_IDLE;
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: uart0 read addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n",
++                  (uint64_t)(DB2020_UART0_BASE + addr), size,
++                  *value);
++    return MEMTX_OK;
++}
++
++static MemTxResult db2020_uart0_write(void *opaque, hwaddr addr,
++                                      uint64_t value, unsigned size,
++                                      MemTxAttrs attrs)
++{
++    DB2020K800iMachineState *state = opaque;
++    unsigned offset = addr;
++    uint8_t *regs = (uint8_t *)state->uart0_regs;
++
++    if (size > 8 || offset > DB2020_UART0_SIZE - size) {
++        return MEMTX_DECODE_ERROR;
++    }
++    memcpy(regs + offset, &value, size);
++    if (offset == 2 && size == 2) {
++        static FILE *uart_tx_dump;
++
++        if (!uart_tx_dump) {
++            uart_tx_dump = fopen("k800i-uart-tx.bin", "wb");
++        }
++        if (uart_tx_dump) {
++            fputc((int)(value & 0xff), uart_tx_dump);
++            fflush(uart_tx_dump);
++        }
++        state->uart0_tx_count++;
++        if (!(state->uart0_tx_count % 1000000)) {
++            fprintf(stderr, "db2020-k800i: uart0 tx count=%u\n",
++                    state->uart0_tx_count);
++            fflush(stderr);
++        }
++    }
++    qemu_log_mask(LOG_UNIMP, "db2020-k800i: uart0 write addr=0x%08" PRIx64
++                  " size=%u value=0x%08" PRIx64 "\n",
++                  (uint64_t)(DB2020_UART0_BASE + addr), size,
++                  value);
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps db2020_uart0_ops = {
++    .read_with_attrs = db2020_uart0_read,
++    .write_with_attrs = db2020_uart0_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
++};
++
++static void db2020_get_ram_base(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint64_t base = DB2020_K800I_MACHINE(obj)->ram_base;
++
++    visit_type_uint64(visitor, name, &base, errp);
++}
++
++static void db2020_set_ram_base(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint64(visitor, name, &DB2020_K800I_MACHINE(obj)->ram_base, errp);
++}
++
++static void db2020_get_probe_reg(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint32_t value = DB2020_K800I_MACHINE(obj)->probe_reg_initial;
++
++    visit_type_uint32(visitor, name, &value, errp);
++}
++
++static void db2020_set_probe_reg(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t value;
++
++    if (visit_type_uint32(visitor, name, &value, errp)) {
++        state->probe_reg_initial = value;
++        state->probe_reg_value = value;
++        state->probe_reg_enabled = true;
++    }
++}
++
++static bool db2020_get_probe_reg_latch(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_reg_latch;
++}
++
++static void db2020_set_probe_reg_latch(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_reg_latch = enable;
++}
++
++static void db2020_get_probe_halfword(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_halfword_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_halfword(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_halfword_initial = initial;
++        state->probe_halfword_value = initial;
++        state->probe_halfword_enabled = true;
++    }
++}
++
++static void db2020_get_probe_bank_map(Object *obj, Visitor *visitor,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    uint32_t initial = DB2020_K800I_MACHINE(obj)->probe_bank_map_initial;
++
++    visit_type_uint32(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_bank_map(Object *obj, Visitor *visitor,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t initial;
++
++    if (visit_type_uint32(visitor, name, &initial, errp)) {
++        state->probe_bank_map_initial = initial;
++        state->probe_bank_map_value = initial;
++        state->probe_bank_map_enabled = true;
++    }
++}
++
++static void db2020_get_probe_power(Object *obj, Visitor *visitor,
++                                   const char *name, void *opaque,
++                                   Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_power_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_power(Object *obj, Visitor *visitor,
++                                   const char *name, void *opaque,
++                                   Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_power_initial = initial;
++        state->probe_power_value = initial;
++        state->probe_power_enabled = true;
++    }
++}
++
++static void db2020_get_probe_emc_config(Object *obj, Visitor *visitor,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    uint32_t initial = DB2020_K800I_MACHINE(obj)->probe_emc_config_initial;
++
++    visit_type_uint32(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_emc_config(Object *obj, Visitor *visitor,
++                                        const char *name, void *opaque,
++                                        Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t initial;
++
++    if (visit_type_uint32(visitor, name, &initial, errp)) {
++        state->probe_emc_config_initial = initial;
++        state->probe_emc_config_enabled = true;
++    }
++}
++
++static void db2020_probe_reset(void *opaque)
++{
++    DB2020K800iMachineState *state = opaque;
++    CPUARMState *env = current_cpu ? &ARM_CPU(current_cpu)->env : NULL;
++
++    state->probe_reset_count++;
++    fprintf(stderr,
++            "db2020-k800i: machine reset #%" PRIu64 " t=%.6f"
++            " pc=0x%08x lr=0x%08x sp=0x%08x\n",
++            state->probe_reset_count,
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
++            env ? env->regs[15] : 0,
++            env ? env->regs[14] : 0,
++            env ? env->regs[13] : 0);
++
++    state->probe_reg_value = state->probe_reg_initial;
++    state->probe_halfword_value = state->probe_halfword_initial;
++    state->probe_bank_map_value = state->probe_bank_map_initial;
++    state->probe_power_value = state->probe_power_initial;
++    state->probe_f905005e_value = 0;
++    state->probe_f905004c_value = state->probe_f905004c_initial;
++    state->probe_f905004a_value = state->probe_f905004a_initial;
++    state->probe_f9050020_value = state->probe_f9050020_initial;
++    state->probe_f9050014_value = state->probe_f9050014_initial;
++    state->probe_f905001c_value = state->probe_f905001c_initial;
++    state->probe_f9050018_value = state->probe_f9050018_initial;
++    state->probe_f9050016_value = state->probe_f9050016_initial;
++    state->probe_f9050010_value = state->probe_f9050010_initial;
++    state->probe_f9050012_value = state->probe_f9050012_initial;
++    state->probe_f9050056_value = state->probe_f9050056_initial;
++    state->probe_f905005c_value = state->probe_f905005c_initial;
++    for (unsigned index = 0; index < ARRAY_SIZE(db2020_uart_probe_bases);
++         index++) {
++        state->probe_fb06000a_value[index] = state->probe_fb06000a_initial;
++        state->probe_fb06000c_value[index] = state->probe_fb06000c_initial;
++        state->probe_fb060012_value[index] = state->probe_fb060012_initial;
++    }
++    memset(state->probe_uart_init, 0, sizeof(state->probe_uart_init));
++    memset(state->probe_fc0400_values, 0, sizeof(state->probe_fc0400_values));
++    memset(state->probe_f905_low_values, 0,
++           sizeof(state->probe_f905_low_values));
++    memset(&state->probe_rtc_retained, 0, sizeof(state->probe_rtc_retained));
++    state->probe_rtc_seconds = 0;
++    state->probe_rtc_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    state->probe_f905000e_value = 0;
++    state->probe_f9050000_value = 0;
++    memset(state->probe_f9010000_values, 0,
++           sizeof(state->probe_f9010000_values));
++    memset(state->probe_f90b0000_values, 0,
++           sizeof(state->probe_f90b0000_values));
++    memset(state->probe_f904_values, 0, sizeof(state->probe_f904_values));
++    memset(state->probe_f907_values, 0, sizeof(state->probe_f907_values));
++    memset(state->probe_f9000000_values, 0, sizeof(state->probe_f9000000_values));
++    memset(state->uart0_regs, 0, sizeof(state->uart0_regs));
++    memset(state->probe_nand_regs, 0, sizeof(state->probe_nand_regs));
++    state->probe_nand_regs[DB2020_PROBE_NAND_READY_OFFSET / 4] = 1;
++    state->probe_nand_operation = DB2020_NAND_IDLE;
++    state->probe_nand_row = 0;
++    state->probe_nand_column = 0;
++    state->probe_nand_area = 0;
++    state->probe_nand_read_status = false;
++    state->probe_nand_failed = false;
++    state->uart0_status_reads = 0;
++    state->uart0_tx_count = 0;
++    state->probe_write_valid = false;
++    state->probe_pll_value = 0;
++    state->probe_pll_ready_ns = 0;
++    state->probe_watchdog_step = 0;
++    memset(state->probe_intc_masks, 0xff, sizeof(state->probe_intc_masks));
++    memset(state->probe_intc_ilr, 0, sizeof(state->probe_intc_ilr));
++    memset(state->probe_intc_aux, 0, sizeof(state->probe_intc_aux));
++    memset(state->probe_intc_pending, 0, sizeof(state->probe_intc_pending));
++    memset(state->probe_intc_status, 0, sizeof(state->probe_intc_status));
++    memset(state->probe_intc_logged_status, 0,
++           sizeof(state->probe_intc_logged_status));
++    state->probe_intc_logged_level = false;
++    memset(state->probe_intc_selected_line, 0,
++           sizeof(state->probe_intc_selected_line));
++    memset(state->probe_intc_selected_valid, 0,
++           sizeof(state->probe_intc_selected_valid));
++    state->timer_control = 0;
++    memset(state->timer_load, 0, sizeof(state->timer_load));
++    memset(state->timer_counter, 0, sizeof(state->timer_counter));
++    memset(state->timer_fraction, 0, sizeof(state->timer_fraction));
++    memset(state->timer_load_written, 0,
++           sizeof(state->timer_load_written));
++    state->timer_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    state->probe_f90b_control = 0;
++    memset(state->probe_f90b_load, 0, sizeof(state->probe_f90b_load));
++    memset(state->probe_f90b_counter, 0, sizeof(state->probe_f90b_counter));
++    memset(state->probe_f90b_fraction, 0, sizeof(state->probe_f90b_fraction));
++    memset(state->probe_f90b_load_written, 0,
++           sizeof(state->probe_f90b_load_written));
++    state->probe_f90b_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    state->probe_f901_reset_armed = false;
++    state->probe_f901_reset_30_zero = false;
++    if (state->irq_timer) {
++        timer_del(state->irq_timer);
++    }
++    if (state->cpu_irq) {
++        qemu_set_irq(state->cpu_irq, 0);
++    }
++    state->probe_dma_config = 0;
++    state->probe_dma_sync = 0;
++    memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
++    memset(state->probe_fa_control, 0, sizeof(state->probe_fa_control));
++    state->probe_fa_mask = 0;
++    state->keypad_control = 0;
++    state->probe_f500_control_value = 0;
++    dbhash_reset(&state->probe_hash_state);
++    memset(state->probe_gam_regs, 0, sizeof(state->probe_gam_regs));
++    state->probe_gam_regs[0] = DB2020_PROBE_GAM_VERSION;
++    memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
++    if (state->probe_emc_config_enabled) {
++        state->probe_setup_words[DB2020_SETUP_EMC_CONFIG] = (DB2020ProbeWord) {
++            .value = state->probe_emc_config_initial,
++            .written = true,
++        };
++    }
++    memset(state->probe_bank_words, 0, sizeof(state->probe_bank_words));
++}
++
++static bool db2020_get_probe_setup_latches(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_setup_latches;
++}
++
++static void db2020_set_probe_setup_latches(Object *obj, bool enable,
++                                           Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_setup_latches = enable;
++}
++
++static bool db2020_get_early_stack_ram(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->early_stack_ram;
++}
++
++static bool db2020_get_probe_wfi_nop(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_wfi_nop;
++}
++
++static void db2020_set_probe_wfi_nop(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_wfi_nop = enable;
++}
++
++static bool db2020_get_probe_bank_latches(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_bank_latches;
++}
++
++static void db2020_set_probe_bank_latches(Object *obj, bool enable,
++                                         Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_bank_latches = enable;
++}
++
++static bool db2020_get_probe_work_ram(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_work_ram_enabled;
++}
++
++static bool db2020_get_probe_empty_cs(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_empty_cs;
++}
++
++static void db2020_set_probe_empty_cs(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_empty_cs = enable;
++}
++
++static bool db2020_get_probe_nor_cfi01(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_nor_cfi01;
++}
++
++static void db2020_set_probe_nor_cfi01(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_nor_cfi01 = enable;
++}
++
++static void db2020_set_probe_nor_otp0(Object *obj, const char *path,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    g_autofree char *data = NULL;
++    gsize size;
++
++    if (!g_file_get_contents(path, &data, &size, NULL)) {
++        error_setg(errp, "cannot read NOR OTP0 fixture '%s'", path);
++        return;
++    }
++    if (size != sizeof(state->probe_nor_otp0)) {
++        error_setg(errp, "NOR OTP0 fixture must contain 9 little-endian words");
++        return;
++    }
++    for (unsigned index = 0; index < PFLASH_CFI01_OTP0_WORDS; index++) {
++        state->probe_nor_otp0[index] = lduw_le_p(data + 2 * index);
++    }
++    state->probe_nor_otp0_enabled = true;
++}
++
++static bool db2020_get_probe_syscon(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_syscon;
++}
++
++static void db2020_set_probe_syscon(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_syscon = enable;
++}
++
++static bool db2020_get_probe_watchdog_key(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_watchdog_key;
++}
++
++static void db2020_set_probe_watchdog_key(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_watchdog_key = enable;
++}
++
++static bool db2020_get_probe_intc(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_intc;
++}
++
++static void db2020_set_probe_intc(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_intc = enable;
++}
++
++static bool db2020_get_probe_dma_init(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_dma_init;
++}
++
++static void db2020_set_probe_dma_init(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_dma_init = enable;
++}
++
++static bool db2020_get_probe_f905005e_write(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_f905005e_write;
++}
++
++static void db2020_set_probe_f905005e_write(Object *obj, bool enable,
++                                           Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_f905005e_write = enable;
++}
++
++static void db2020_get_probe_f905004c(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f905004c_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f905004c(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f905004c_initial = initial;
++        state->probe_f905004c_value = initial;
++        state->probe_f905004c_enabled = true;
++    }
++}
++
++static void db2020_get_probe_f905004a(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f905004a_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f905004a(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f905004a_initial = initial;
++        state->probe_f905004a_value = initial;
++        state->probe_f905004a_enabled = true;
++    }
++}
++
++static void db2020_get_probe_f9050020(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050020_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f9050020(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f9050020_initial = initial;
++        state->probe_f9050020_value = initial;
++        state->probe_f9050020_enabled = true;
++    }
++}
++
++static void db2020_get_probe_f9050014(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050014_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f9050014(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f9050014_initial = initial;
++        state->probe_f9050014_value = initial;
++        state->probe_f9050014_enabled = true;
+     }
+-    qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped write addr=0x%08" PRIx64
+-                  " size=%u value=0x%" PRIx64 "\n", (uint64_t)addr, size,
+-                  value);
+-    return MEMTX_DECODE_ERROR;
+ }
+ 
+-static const MemoryRegionOps db2020_unmapped_ops = {
+-    .read_with_attrs = db2020_unmapped_read,
+-    .write_with_attrs = db2020_unmapped_write,
+-    .endianness = DEVICE_NATIVE_ENDIAN,
+-    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+-    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+-};
++static void db2020_get_probe_f905001c(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f905001c_initial;
+ 
+-static void db2020_get_ram_base(Object *obj, Visitor *visitor, const char *name,
+-                                void *opaque, Error **errp)
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f905001c(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
+ {
+-    uint64_t base = DB2020_K800I_MACHINE(obj)->ram_base;
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
+ 
+-    visit_type_uint64(visitor, name, &base, errp);
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f905001c_initial = initial;
++        state->probe_f905001c_value = initial;
++        state->probe_f905001c_enabled = true;
++    }
+ }
+ 
+-static void db2020_set_ram_base(Object *obj, Visitor *visitor, const char *name,
+-                                void *opaque, Error **errp)
++static void db2020_get_probe_f9050018(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
+ {
+-    visit_type_uint64(visitor, name, &DB2020_K800I_MACHINE(obj)->ram_base, errp);
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050018_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
+ }
+ 
+-static void db2020_get_probe_reg(Object *obj, Visitor *visitor, const char *name,
+-                                void *opaque, Error **errp)
++static void db2020_set_probe_f9050018(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
+ {
+-    uint32_t value = DB2020_K800I_MACHINE(obj)->probe_reg_initial;
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
+ 
+-    visit_type_uint32(visitor, name, &value, errp);
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f9050018_initial = initial;
++        state->probe_f9050018_value = initial;
++        state->probe_f9050018_enabled = true;
++    }
+ }
+ 
+-static void db2020_set_probe_reg(Object *obj, Visitor *visitor, const char *name,
+-                                void *opaque, Error **errp)
++static void db2020_get_probe_f9050016(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050016_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f9050016(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
+-    uint32_t value;
++    uint16_t initial;
+ 
+-    if (visit_type_uint32(visitor, name, &value, errp)) {
+-        state->probe_reg_initial = value;
+-        state->probe_reg_value = value;
+-        state->probe_reg_enabled = true;
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f9050016_initial = initial;
++        state->probe_f9050016_value = initial;
++        state->probe_f9050016_enabled = true;
+     }
+ }
+ 
+-static bool db2020_get_probe_reg_latch(Object *obj, Error **errp)
++static void db2020_get_probe_f9050010(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_reg_latch;
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050010_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
+ }
+ 
+-static void db2020_set_probe_reg_latch(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_f9050010(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_reg_latch = enable;
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f9050010_initial = initial;
++        state->probe_f9050010_value = initial;
++        state->probe_f9050010_enabled = true;
++    }
+ }
+ 
+-static void db2020_get_probe_halfword(Object *obj, Visitor *visitor,
++static void db2020_get_probe_f9050012(Object *obj, Visitor *visitor,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+ {
+-    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_halfword_initial;
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050012_initial;
+ 
+     visit_type_uint16(visitor, name, &initial, errp);
+ }
+ 
+-static void db2020_set_probe_halfword(Object *obj, Visitor *visitor,
++static void db2020_set_probe_f9050012(Object *obj, Visitor *visitor,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+ {
+@@ -560,207 +2946,222 @@ static void db2020_set_probe_halfword(Object *obj, Visitor *visitor,
+     uint16_t initial;
+ 
+     if (visit_type_uint16(visitor, name, &initial, errp)) {
+-        state->probe_halfword_initial = initial;
+-        state->probe_halfword_value = initial;
+-        state->probe_halfword_enabled = true;
++        state->probe_f9050012_initial = initial;
++        state->probe_f9050012_value = initial;
++        state->probe_f9050012_enabled = true;
+     }
+ }
+ 
+-static void db2020_get_probe_bank_map(Object *obj, Visitor *visitor,
++static void db2020_get_probe_f9050056(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f9050056_initial;
++
++    visit_type_uint16(visitor, name, &initial, errp);
++}
++
++static void db2020_set_probe_f9050056(Object *obj, Visitor *visitor,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint16_t initial;
++
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f9050056_initial = initial;
++        state->probe_f9050056_value = initial;
++        state->probe_f9050056_enabled = true;
++    }
++}
++
++static void db2020_get_probe_f905005c(Object *obj, Visitor *visitor,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+ {
+-    uint32_t initial = DB2020_K800I_MACHINE(obj)->probe_bank_map_initial;
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_f905005c_initial;
+ 
+-    visit_type_uint32(visitor, name, &initial, errp);
++    visit_type_uint16(visitor, name, &initial, errp);
+ }
+ 
+-static void db2020_set_probe_bank_map(Object *obj, Visitor *visitor,
++static void db2020_set_probe_f905005c(Object *obj, Visitor *visitor,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
+-    uint32_t initial;
++    uint16_t initial;
+ 
+-    if (visit_type_uint32(visitor, name, &initial, errp)) {
+-        state->probe_bank_map_initial = initial;
+-        state->probe_bank_map_value = initial;
+-        state->probe_bank_map_enabled = true;
++    if (visit_type_uint16(visitor, name, &initial, errp)) {
++        state->probe_f905005c_initial = initial;
++        state->probe_f905005c_value = initial;
++        state->probe_f905005c_enabled = true;
+     }
+ }
+ 
+-static void db2020_get_probe_power(Object *obj, Visitor *visitor,
+-                                   const char *name, void *opaque,
+-                                   Error **errp)
++static void db2020_get_probe_fb06000c(Object *obj, Visitor *visitor,
++                                      const char *name, void *opaque,
++                                      Error **errp)
+ {
+-    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_power_initial;
++    uint16_t initial = DB2020_K800I_MACHINE(obj)->probe_fb06000c_initial;
+ 
+     visit_type_uint16(visitor, name, &initial, errp);
+ }
+ 
+-static void db2020_set_probe_power(Object *obj, Visitor *visitor,
+-                                   const char *name, void *opaque,
+-                                   Error **errp)
++static void db2020_set_probe_fb06000c(Object *obj, Visitor *visitor,
++                                      const char *name, void *opaque,
++                                      Error **errp)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
+     uint16_t initial;
+ 
+     if (visit_type_uint16(visitor, name, &initial, errp)) {
+-        state->probe_power_initial = initial;
+-        state->probe_power_value = initial;
+-        state->probe_power_enabled = true;
++        state->probe_fb06000c_initial = initial;
++        for (unsigned index = 0; index < ARRAY_SIZE(db2020_uart_probe_bases);
++             index++) {
++            state->probe_fb06000c_value[index] = initial;
++        }
++        state->probe_fb06000c_enabled = true;
+     }
+ }
+ 
+-static void db2020_get_probe_emc_config(Object *obj, Visitor *visitor,
+-                                        const char *name, void *opaque,
+-                                        Error **errp)
++static bool db2020_get_probe_iram(Object *obj, Error **errp)
+ {
+-    uint32_t initial = DB2020_K800I_MACHINE(obj)->probe_emc_config_initial;
++    return DB2020_K800I_MACHINE(obj)->probe_iram;
++}
+ 
+-    visit_type_uint32(visitor, name, &initial, errp);
++static void db2020_set_probe_iram(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_iram = enable;
+ }
+ 
+-static void db2020_set_probe_emc_config(Object *obj, Visitor *visitor,
+-                                        const char *name, void *opaque,
+-                                        Error **errp)
++static bool db2020_get_probe_fc0400(Object *obj, Error **errp)
+ {
+-    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
+-    uint32_t initial;
++    return DB2020_K800I_MACHINE(obj)->probe_fc0400_enabled;
++}
+ 
+-    if (visit_type_uint32(visitor, name, &initial, errp)) {
+-        state->probe_emc_config_initial = initial;
+-        state->probe_emc_config_enabled = true;
+-    }
++static void db2020_set_probe_fc0400(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_fc0400_enabled = enable;
+ }
+ 
+-static void db2020_probe_reset(void *opaque)
++static bool db2020_get_probe_f9010000(Object *obj, Error **errp)
+ {
+-    DB2020K800iMachineState *state = opaque;
++    return DB2020_K800I_MACHINE(obj)->probe_f9010000_enabled;
++}
+ 
+-    state->probe_reg_value = state->probe_reg_initial;
+-    state->probe_halfword_value = state->probe_halfword_initial;
+-    state->probe_bank_map_value = state->probe_bank_map_initial;
+-    state->probe_power_value = state->probe_power_initial;
+-    state->probe_write_valid = false;
+-    state->probe_pll_value = 0;
+-    state->probe_pll_ready_ns = 0;
+-    state->probe_watchdog_step = 0;
+-    memset(state->probe_intc_masks, 0xff, sizeof(state->probe_intc_masks));
+-    memset(state->probe_intc_ilr, 0, sizeof(state->probe_intc_ilr));
+-    state->probe_dma_config = 0;
+-    state->probe_dma_sync = 0;
+-    memset(state->probe_syscon_values, 0, sizeof(state->probe_syscon_values));
+-    memset(state->probe_setup_words, 0, sizeof(state->probe_setup_words));
+-    if (state->probe_emc_config_enabled) {
+-        state->probe_setup_words[DB2020_SETUP_EMC_CONFIG] = (DB2020ProbeWord) {
+-            .value = state->probe_emc_config_initial,
+-            .written = true,
+-        };
+-    }
+-    memset(state->probe_bank_words, 0, sizeof(state->probe_bank_words));
++static void db2020_set_probe_f9010000(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_f9010000_enabled = enable;
+ }
+ 
+-static bool db2020_get_probe_setup_latches(Object *obj, Error **errp)
++static bool db2020_get_probe_f90b0000(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_setup_latches;
++    return DB2020_K800I_MACHINE(obj)->probe_f90b0000_enabled;
+ }
+ 
+-static void db2020_set_probe_setup_latches(Object *obj, bool enable,
+-                                           Error **errp)
++static void db2020_set_probe_f90b0000(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_setup_latches = enable;
++    DB2020_K800I_MACHINE(obj)->probe_f90b0000_enabled = enable;
+ }
+ 
+-static bool db2020_get_early_stack_ram(Object *obj, Error **errp)
++static bool db2020_get_probe_f904_low(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->early_stack_ram;
++    return DB2020_K800I_MACHINE(obj)->probe_f904_low_enabled;
+ }
+ 
+-static bool db2020_get_probe_bank_latches(Object *obj, Error **errp)
++static void db2020_set_probe_f904_low(Object *obj, bool enable, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_bank_latches;
++    DB2020_K800I_MACHINE(obj)->probe_f904_low_enabled = enable;
+ }
+ 
+-static void db2020_set_probe_bank_latches(Object *obj, bool enable,
+-                                         Error **errp)
++static bool db2020_get_probe_fa(Object *obj, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_bank_latches = enable;
++    return DB2020_K800I_MACHINE(obj)->probe_fa_enabled;
+ }
+ 
+-static bool db2020_get_probe_work_ram(Object *obj, Error **errp)
++static void db2020_set_probe_fa(Object *obj, bool enable, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_work_ram_enabled;
++    DB2020_K800I_MACHINE(obj)->probe_fa_enabled = enable;
+ }
+ 
+-static bool db2020_get_probe_empty_cs(Object *obj, Error **errp)
++static bool db2020_get_probe_f500_control(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_empty_cs;
++    return DB2020_K800I_MACHINE(obj)->probe_f500_control;
+ }
+ 
+-static void db2020_set_probe_empty_cs(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_f500_control(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_empty_cs = enable;
++    DB2020_K800I_MACHINE(obj)->probe_f500_control = enable;
+ }
+ 
+-static bool db2020_get_probe_nor_cfi01(Object *obj, Error **errp)
++static bool db2020_get_probe_hash(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_nor_cfi01;
++    return DB2020_K800I_MACHINE(obj)->probe_hash;
+ }
+ 
+-static void db2020_set_probe_nor_cfi01(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_hash(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_nor_cfi01 = enable;
++    DB2020_K800I_MACHINE(obj)->probe_hash = enable;
+ }
+ 
+-static bool db2020_get_probe_syscon(Object *obj, Error **errp)
++static bool db2020_get_probe_gam(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_syscon;
++    return DB2020_K800I_MACHINE(obj)->probe_gam_enabled;
+ }
+ 
+-static void db2020_set_probe_syscon(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_gam(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_syscon = enable;
++    DB2020_K800I_MACHINE(obj)->probe_gam_enabled = enable;
+ }
+ 
+-static bool db2020_get_probe_watchdog_key(Object *obj, Error **errp)
++static bool db2020_get_probe_f9050000(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_watchdog_key;
++    return DB2020_K800I_MACHINE(obj)->probe_f9050000_enabled;
+ }
+ 
+-static void db2020_set_probe_watchdog_key(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_f9050000(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_watchdog_key = enable;
++    DB2020_K800I_MACHINE(obj)->probe_f9050000_enabled = enable;
+ }
+ 
+-static bool db2020_get_probe_intc(Object *obj, Error **errp)
++static bool db2020_get_probe_f905000e(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_intc;
++    return DB2020_K800I_MACHINE(obj)->probe_f905000e_enabled;
+ }
+ 
+-static void db2020_set_probe_intc(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_f905000e(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_intc = enable;
++    DB2020_K800I_MACHINE(obj)->probe_f905000e_enabled = enable;
+ }
+ 
+-static bool db2020_get_probe_dma_init(Object *obj, Error **errp)
++static bool db2020_get_probe_rtc_clock(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_dma_init;
++    return DB2020_K800I_MACHINE(obj)->probe_rtc_clock;
+ }
+ 
+-static void db2020_set_probe_dma_init(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_rtc_clock(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_dma_init = enable;
++    DB2020_K800I_MACHINE(obj)->probe_rtc_clock = enable;
+ }
+ 
+-static bool db2020_get_probe_iram(Object *obj, Error **errp)
++static bool db2020_get_probe_f905_low(Object *obj, Error **errp)
+ {
+-    return DB2020_K800I_MACHINE(obj)->probe_iram;
++    return DB2020_K800I_MACHINE(obj)->probe_f905_low_enabled;
+ }
+ 
+-static void db2020_set_probe_iram(Object *obj, bool enable, Error **errp)
++static void db2020_set_probe_f905_low(Object *obj, bool enable, Error **errp)
+ {
+-    DB2020_K800I_MACHINE(obj)->probe_iram = enable;
++    DB2020_K800I_MACHINE(obj)->probe_f905_low_enabled = enable;
++}
++
++static bool db2020_get_probe_f9000000(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_f9000000_enabled;
++}
++
++static void db2020_set_probe_f9000000(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_f9000000_enabled = enable;
+ }
+ 
+ static void db2020_set_probe_work_ram(Object *obj, bool enable, Error **errp)
+@@ -803,6 +3204,70 @@ static void db2020_set_early_tcm(Object *obj, bool enable, Error **errp)
+     DB2020_K800I_MACHINE(obj)->early_tcm = enable;
+ }
+ 
++static bool db2020_get_probe_tcm_watch(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_tcm_watch;
++}
++
++static void db2020_set_probe_tcm_watch(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_tcm_watch = enable;
++}
++
++static uint64_t db2020_tcm_region_read(void *opaque, hwaddr addr, unsigned size)
++{
++    DB2020TCMRegion *region = opaque;
++
++    return ldn_le_p(region->state->tcm_data[region->bank] + addr, size);
++}
++
++static void db2020_tcm_region_write(void *opaque, hwaddr addr, uint64_t value,
++                                    unsigned size)
++{
++    DB2020TCMRegion *region = opaque;
++    DB2020K800iMachineState *state = region->state;
++    uint8_t *data = state->tcm_data[region->bank];
++
++    if (addr < 0x40) {
++        CPUARMState *env = current_cpu ? &ARM_CPU(current_cpu)->env : NULL;
++        uint32_t before = ldl_le_p(data + (addr & ~3U));
++        uint32_t after;
++
++        stn_le_p(data + addr, size, value);
++        after = ldl_le_p(data + (addr & ~3U));
++        fprintf(stderr,
++                "db2020-k800i: %s write addr=0x%08" PRIx64
++                " size=%u value=0x%" PRIx64 " word=0x%08" PRIx32
++                "->0x%08" PRIx32 " pc=0x%08" PRIx32 " lr=0x%08" PRIx32
++                " sp=0x%08" PRIx32 " cpsr=0x%08" PRIx32 " thumb=%d\n",
++                db2020_tcm_banks[region->bank].name, (uint64_t)addr, size,
++                value, before, after,
++                env ? env->regs[15] : 0, env ? env->regs[14] : 0,
++                env ? env->regs[13] : 0, env ? env->uncached_cpsr : 0,
++                env ? env->thumb : 0);
++        fflush(stderr);
++        return;
++    }
++
++    stn_le_p(data + addr, size, value);
++}
++
++static const MemoryRegionOps db2020_tcm_watch_ops = {
++    .read = db2020_tcm_region_read,
++    .write = db2020_tcm_region_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++        .unaligned = true,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++        .unaligned = true,
++    },
++};
++
+ static uint64_t db2020_tcm_read(CPUARMState *env, const ARMCPRegInfo *reg)
+ {
+     DB2020K800iMachineState *state = DB2020_K800I_MACHINE(current_machine);
+@@ -840,6 +3305,14 @@ static void db2020_tcm_write(CPUARMState *env, const ARMCPRegInfo *reg,
+     qemu_log_mask(LOG_UNIMP, "db2020-k800i: %s base=0x%08" PRIx32
+                   " size=0x%x enabled=%u\n", db2020_tcm_banks[bank].name,
+                   base, size, enabled);
++    if (state->probe_tcm_watch) {
++        fprintf(stderr,
++                "db2020-k800i: %s map base=0x%08" PRIx32 " size=0x%x"
++                " enabled=%u pc=0x%08" PRIx32 " lr=0x%08" PRIx32 "\n",
++                db2020_tcm_banks[bank].name, base, size, enabled,
++                env->regs[15], env->regs[14]);
++        fflush(stderr);
++    }
+ }
+ 
+ static void db2020_tcm_reset(void *opaque)
+@@ -848,6 +3321,9 @@ static void db2020_tcm_reset(void *opaque)
+ 
+     for (unsigned bank = 0; bank < ARRAY_SIZE(db2020_tcm_banks); bank++) {
+         state->tcm_config[bank] = 0;
++        if (state->tcm_data[bank]) {
++            memset(state->tcm_data[bank], 0, db2020_tcm_banks[bank].size);
++        }
+         memory_region_set_enabled(&state->tcm[bank], false);
+     }
+ }
+@@ -870,9 +3346,22 @@ static void db2020_tcm_init(DB2020K800iMachineState *state, ARMCPU *cpu,
+             .readfn = db2020_tcm_read, .writefn = db2020_tcm_write,
+         };
+ 
+-        memory_region_init_ram(&state->tcm[bank], NULL,
+-                               bank ? "db2020-k800i.itcm" : "db2020-k800i.dtcm",
+-                               db2020_tcm_banks[bank].size, &error_fatal);
++        if (state->probe_tcm_watch) {
++            state->tcm_data[bank] = g_malloc0(db2020_tcm_banks[bank].size);
++            state->tcm_region[bank].state = state;
++            state->tcm_region[bank].bank = bank;
++            memory_region_init_io(&state->tcm[bank], NULL,
++                                  &db2020_tcm_watch_ops,
++                                  &state->tcm_region[bank],
++                                  bank ? "db2020-k800i.itcm"
++                                       : "db2020-k800i.dtcm",
++                                  db2020_tcm_banks[bank].size);
++        } else {
++            memory_region_init_ram(&state->tcm[bank], NULL,
++                                   bank ? "db2020-k800i.itcm"
++                                        : "db2020-k800i.dtcm",
++                                   db2020_tcm_banks[bank].size, &error_fatal);
++        }
+         memory_region_set_enabled(&state->tcm[bank], false);
+         memory_region_add_subregion_overlap(system_memory, 0,
+                                             &state->tcm[bank], 1);
+@@ -930,6 +3419,10 @@ static void db2020_k800i_init(MachineState *machine)
+         error_report("db2020-k800i: probe-14000000-latch requires probe-14000000");
+         exit(EXIT_FAILURE);
+     }
++    if (state->probe_nor_otp0_enabled && (!state->probe_nor_cfi01 || !nor)) {
++        error_report("db2020-k800i: probe-nor-otp0 requires probe-nor-cfi01 and pflash");
++        exit(EXIT_FAILURE);
++    }
+     if (!machine->ram || state->ram_base >= DB2020_ADDRESS_SPACE_SIZE ||
+         machine->ram_size > DB2020_ADDRESS_SPACE_SIZE - state->ram_base) {
+         error_report("db2020-k800i: RAM must fit within the 32-bit address space");
+@@ -970,14 +3463,15 @@ static void db2020_k800i_init(MachineState *machine)
+     if (nor) {
+         BlockBackend *blk = blk_by_legacy_dinfo(nor);
+ 
+-        if (blk_supports_write_perm(blk)) {
+-            error_report("db2020-k800i: probe NOR requires readonly=on");
+-            exit(EXIT_FAILURE);
+-        }
+         if (state->probe_nor_cfi01) {
+-            pflash_cfi01_register(DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
+-                                  DB2020_PROBE_NOR_SIZE, blk, 256 * KiB, 2,
+-                                  0xffff, 0xffff, 0xffff, 0xffff, 0);
++            PFlashCFI01 *flash = pflash_cfi01_register(
++                DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
++                DB2020_PROBE_NOR_SIZE, blk, 256 * KiB, 2,
++                0xffff, 0xffff, 0xffff, 0xffff, 0);
++
++            if (state->probe_nor_otp0_enabled) {
++                pflash_cfi01_set_otp0(flash, state->probe_nor_otp0);
++            }
+         } else {
+             pflash_cfi02_register(DB2020_PROBE_NOR_BASE, "db2020-k800i.probe-nor",
+                                   DB2020_PROBE_NOR_SIZE, blk,
+@@ -1008,12 +3502,81 @@ static void db2020_k800i_init(MachineState *machine)
+                                     &state->probe_iram_region);
+     }
+ 
++    if (state->probe_gam_enabled) {
++        memory_region_init_io(&state->probe_gam, OBJECT(machine),
++                              &db2020_probe_gam_ops, state,
++                              "db2020-k800i.probe-gam",
++                              DB2020_PROBE_GAM_SIZE);
++        memory_region_add_subregion(system_memory, DB2020_PROBE_GAM_BASE,
++                                    &state->probe_gam);
++    }
++
++    memory_region_init_io(&state->probe_nand, OBJECT(machine),
++                          &db2020_probe_nand_ops, state,
++                          "db2020-k800i.probe-nand",
++                          DB2020_PROBE_NAND_SIZE);
++    memory_region_add_subregion(system_memory, DB2020_PROBE_NAND_BASE,
++                                &state->probe_nand);
++    memory_region_init_ram_flags_nomigrate(&state->probe_nand_storage,
++                                           OBJECT(machine),
++                                           "db2020-k800i.probe-nand-storage",
++                                           DB2020_PROBE_NAND_STORAGE_SIZE, 0,
++                                           &error_fatal);
++    state->probe_nand_pages =
++        memory_region_get_ram_ptr(&state->probe_nand_storage);
++    memset(state->probe_nand_pages, 0xff, DB2020_PROBE_NAND_STORAGE_SIZE);
++
++    memory_region_init_ram(&state->display_framebuffer, NULL,
++                           "db2020-k800i.framebuffer",
++                           DB2020_K800I_FRAMEBUFFER_SIZE, &error_fatal);
++    memory_region_add_subregion(system_memory, DB2020_K800I_FRAMEBUFFER_BASE,
++                                &state->display_framebuffer);
++    memory_region_init_io(&state->uart0, OBJECT(machine), &db2020_uart0_ops,
++                          state, "db2020-k800i.uart0", DB2020_UART0_SIZE);
++    memory_region_add_subregion(system_memory, DB2020_UART0_BASE,
++                                &state->uart0);
++    memory_region_init_ram(&state->high_vectors, NULL,
++                           "db2020-k800i.high-vectors",
++                           DB2020_HIGH_VECTORS_SIZE, &error_fatal);
++    memory_region_add_subregion(system_memory, DB2020_HIGH_VECTORS_BASE,
++                                &state->high_vectors);
++    state->display_guest_framebuffer =
++        memory_region_get_ram_ptr(&state->display_framebuffer);
++    memset(state->display_guest_framebuffer, 0xff,
++           DB2020_K800I_FRAMEBUFFER_SIZE);
++    state->display_pixels = g_new0(uint32_t,
++                                   DB2020_K800I_DISPLAY_WIDTH *
++                                   DB2020_K800I_DISPLAY_HEIGHT);
++    for (unsigned index = 0;
++         index < DB2020_K800I_DISPLAY_WIDTH * DB2020_K800I_DISPLAY_HEIGHT;
++         index++) {
++        state->display_pixels[index] = 0xffffffff;
++    }
++    state->display = qemu_graphic_console_create(NULL, 0,
++                                                 &db2020_display_ops, state);
++    qemu_console_resize(state->display, DB2020_K800I_DISPLAY_WIDTH,
++                        DB2020_K800I_DISPLAY_HEIGHT);
++    state->display_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                        db2020_display_refresh, state);
++    timer_mod(state->display_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++              DB2020_K800I_DISPLAY_REFRESH_MS);
++    db2020_display_update(state);
++
+     if (state->early_tcm && !g_str_equal(machine->cpu_type,
+                                          ARM_CPU_TYPE_NAME("arm926"))) {
+         error_report("db2020-k800i: early-tcm requires an ARM926 CPU");
+         exit(EXIT_FAILURE);
+     }
+     cpu = cpu_create(machine->cpu_type);
++    state->cpu_irq = qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ);
++    state->irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                    db2020_timer_expire, state);
++    state->cpu_hooks = (ARMBoardHooks) {
++        .opaque = state,
++        .wfi_nop = state->probe_wfi_nop,
++    };
++    ARM_CPU(cpu)->env.board_hooks = &state->cpu_hooks;
+     if (state->early_tcm) {
+         db2020_tcm_init(state, ARM_CPU(cpu), system_memory);
+     }
+@@ -1022,7 +3585,21 @@ static void db2020_k800i_init(MachineState *machine)
+         state->probe_bank_latches || state->probe_bank_map_enabled ||
+         state->probe_power_enabled || state->probe_syscon ||
+         state->probe_emc_config_enabled || state->probe_watchdog_key ||
+-        state->probe_intc || state->probe_dma_init) {
++        state->probe_intc || state->probe_dma_init ||
++        state->probe_f905005e_write || state->probe_f905_low_enabled ||
++        state->probe_rtc_clock ||
++        state->probe_f905000e_enabled ||
++        state->probe_f9050000_enabled ||
++        state->probe_f905004c_enabled ||
++        state->probe_f905004a_enabled || state->probe_f9050020_enabled ||
++        state->probe_f9050014_enabled || state->probe_f905001c_enabled ||
++        state->probe_f9050018_enabled || state->probe_f9050016_enabled ||
++        state->probe_f9050010_enabled || state->probe_f9050012_enabled ||
++        state->probe_f9050056_enabled || state->probe_f905005c_enabled ||
++        state->probe_f9000000_enabled ||
++        state->probe_f9010000_enabled || state->probe_f90b0000_enabled ||
++        state->probe_f904_low_enabled || state->probe_gam_enabled ||
++        state->probe_fa_enabled || state->probe_f500_control || state->probe_hash) {
+         qemu_register_reset(db2020_probe_reset, state);
+     }
+ }
+@@ -1053,6 +3630,16 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_get_early_tcm, db2020_set_early_tcm);
+     object_class_property_set_description(oc, "early-tcm",
+                                           "Probe ARM926 TCM (default off)");
++    object_class_property_add_bool(oc, "probe-tcm-watch",
++                                   db2020_get_probe_tcm_watch,
++                                   db2020_set_probe_tcm_watch);
++    object_class_property_set_description(oc, "probe-tcm-watch",
++                                          "Log low-address TCM writes (default off)");
++    object_class_property_add_bool(oc, "probe-wfi-nop",
++                                   db2020_get_probe_wfi_nop,
++                                   db2020_set_probe_wfi_nop);
++    object_class_property_set_description(oc, "probe-wfi-nop",
++                                          "Treat WFI as NOP for boot tracing (default off)");
+     object_class_property_add(oc, "probe-14000000", "uint32",
+                               db2020_get_probe_reg, db2020_set_probe_reg,
+                               NULL, NULL);
+@@ -1098,10 +3685,14 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_set_probe_nor_cfi01);
+     object_class_property_set_description(oc, "probe-nor-cfi01",
+                                           "Use Intel-style CFI for the read-only probe NOR (default off)");
++    object_class_property_add_str(oc, "probe-nor-otp0", NULL,
++                                  db2020_set_probe_nor_otp0);
++    object_class_property_set_description(oc, "probe-nor-otp0",
++                                          "Read-only 18-byte fixture for the first CFI01 OTP bank");
+     object_class_property_add_bool(oc, "probe-syscon", db2020_get_probe_syscon,
+                                    db2020_set_probe_syscon);
+     object_class_property_set_description(oc, "probe-syscon",
+-                                          "Probe early SYSCON registers and PLL lock (default off)");
++                                          "Probe SYSCON registers, chip ID and PLL lock (default off)");
+     object_class_property_add_bool(oc, "probe-watchdog-key",
+                                    db2020_get_probe_watchdog_key,
+                                    db2020_set_probe_watchdog_key);
+@@ -1116,10 +3707,80 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_set_probe_dma_init);
+     object_class_property_set_description(oc, "probe-dma-init",
+                                           "Probe DMA startup registers without transfers or IRQs (default off)");
++    object_class_property_add_bool(oc, "probe-f905005e-write",
++                                   db2020_get_probe_f905005e_write,
++                                   db2020_set_probe_f905005e_write);
++    object_class_property_set_description(oc, "probe-f905005e-write",
++                                          "Latch only halfword write 2 at 0xf905005e (default off)");
+     object_class_property_add_bool(oc, "probe-iram", db2020_get_probe_iram,
+                                    db2020_set_probe_iram);
+     object_class_property_set_description(oc, "probe-iram",
+                                           "Map 12 KiB of diagnostic RAM at 0xf6000000 (default off)");
++    object_class_property_add_bool(oc, "probe-fc0400xx",
++                                   db2020_get_probe_fc0400,
++                                   db2020_set_probe_fc0400);
++    object_class_property_set_description(oc, "probe-fc0400xx",
++                                          "Latch byte-wise serial registers 0xfc040000 through 0xfc040016 (default off)");
++    object_class_property_add_bool(oc, "probe-rtc-clock",
++                                   db2020_get_probe_rtc_clock,
++                                   db2020_set_probe_rtc_clock);
++    object_class_property_set_description(oc, "probe-rtc-clock",
++                                          "Drive RTC hours, minutes and seconds from virtual time (default off)");
++    object_class_property_add_bool(oc, "probe-f905-low",
++                                   db2020_get_probe_f905_low,
++                                   db2020_set_probe_f905_low);
++    object_class_property_set_description(oc, "probe-f905-low",
++                                          "Latch observed halfword status registers at 0xf9050002, 0x0004, 0x0006, 0x0008, 0x000c and 0x001e (default off)");
++    object_class_property_add_bool(oc, "probe-f905000e",
++                                   db2020_get_probe_f905000e,
++                                   db2020_set_probe_f905000e);
++    object_class_property_set_description(oc, "probe-f905000e",
++                                          "Latch halfword register 0xf905000e (default off)");
++    object_class_property_add_bool(oc, "probe-f9050000",
++                                   db2020_get_probe_f9050000,
++                                   db2020_set_probe_f9050000);
++    object_class_property_set_description(oc, "probe-f9050000",
++                                          "Latch halfword register 0xf9050000 (default off)");
++    object_class_property_add_bool(oc, "probe-f9010000",
++                                   db2020_get_probe_f9010000,
++                                   db2020_set_probe_f9010000);
++    object_class_property_set_description(oc, "probe-f9010000",
++                                          "Read/write word latches at 0xf9010000, 0xf9010004 and 0xf9010008 (default off)");
++    object_class_property_add_bool(oc, "probe-f90b-low",
++                                   db2020_get_probe_f90b0000,
++                                   db2020_set_probe_f90b0000);
++    object_class_property_set_description(oc, "probe-f90b-low",
++                                          "Read/write word latches at 0xf90b0000, 0xf90b0004 and 0xf90b0008 (default off)");
++    object_class_property_add_bool(oc, "probe-f904-low",
++                                   db2020_get_probe_f904_low,
++                                   db2020_set_probe_f904_low);
++    object_class_property_set_description(oc, "probe-f904-low",
++                                          "Probe I2C halfword latches and ready status at 0xf9040000 and 0xf9070000 (default off)");
++    object_class_property_add_bool(oc, "probe-fa",
++                                   db2020_get_probe_fa,
++                                   db2020_set_probe_fa);
++    object_class_property_set_description(oc, "probe-fa",
++                                          "Probe FA interface startup registers (default off)");
++    object_class_property_add_bool(oc, "probe-f500-control",
++                                   db2020_get_probe_f500_control,
++                                   db2020_set_probe_f500_control);
++    object_class_property_set_description(oc, "probe-f500-control",
++                                          "Latch F500 control settings before command execution (default off)");
++    object_class_property_add_bool(oc, "probe-hash",
++                                   db2020_get_probe_hash,
++                                   db2020_set_probe_hash);
++    object_class_property_set_description(oc, "probe-hash",
++                                          "Probe the standard SHA-1 FIFO (default off)");
++    object_class_property_add_bool(oc, "probe-gam",
++                                   db2020_get_probe_gam,
++                                   db2020_set_probe_gam);
++    object_class_property_set_description(oc, "probe-gam",
++                                          "Model GAM registers at 0xf7000000 with version 0x4100 (default off)");
++    object_class_property_add_bool(oc, "probe-f9000000",
++                                   db2020_get_probe_f9000000,
++                                   db2020_set_probe_f9000000);
++    object_class_property_set_description(oc, "probe-f9000000",
++                                          "Latch halfword registers 0xf9000000 through 0xf9000074 (default off)");
+     object_class_property_add(oc, "probe-f9090052", "uint16",
+                               db2020_get_probe_halfword,
+                               db2020_set_probe_halfword, NULL, NULL);
+@@ -1140,6 +3801,66 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                               db2020_set_probe_power, NULL, NULL);
+     object_class_property_set_description(oc, "probe-f9050058",
+                                           "Initial value of probe halfword latch at 0xf9050058");
++    object_class_property_add(oc, "probe-f905004c", "uint16",
++                              db2020_get_probe_f905004c,
++                              db2020_set_probe_f905004c, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f905004c",
++                                          "Initial value of halfword latch at 0xf905004c");
++    object_class_property_add(oc, "probe-f905004a", "uint16",
++                              db2020_get_probe_f905004a,
++                              db2020_set_probe_f905004a, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f905004a",
++                                          "Initial value of halfword latch at 0xf905004a");
++    object_class_property_add(oc, "probe-f9050020", "uint16",
++                              db2020_get_probe_f9050020,
++                              db2020_set_probe_f9050020, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050020",
++                                          "Initial value of halfword latch at 0xf9050020");
++    object_class_property_add(oc, "probe-f9050014", "uint16",
++                              db2020_get_probe_f9050014,
++                              db2020_set_probe_f9050014, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050014",
++                                          "Initial value of halfword latch at 0xf9050014");
++    object_class_property_add(oc, "probe-f905001c", "uint16",
++                              db2020_get_probe_f905001c,
++                              db2020_set_probe_f905001c, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f905001c",
++                                          "Initial value of read-only halfword latch at 0xf905001c");
++    object_class_property_add(oc, "probe-f9050018", "uint16",
++                              db2020_get_probe_f9050018,
++                              db2020_set_probe_f9050018, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050018",
++                                          "Initial value of halfword latch at 0xf9050018");
++    object_class_property_add(oc, "probe-f9050016", "uint16",
++                              db2020_get_probe_f9050016,
++                              db2020_set_probe_f9050016, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050016",
++                                          "Initial value of halfword latch at 0xf9050016");
++    object_class_property_add(oc, "probe-f9050010", "uint16",
++                              db2020_get_probe_f9050010,
++                              db2020_set_probe_f9050010, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050010",
++                                          "Initial value of halfword latch at 0xf9050010");
++    object_class_property_add(oc, "probe-f9050012", "uint16",
++                              db2020_get_probe_f9050012,
++                              db2020_set_probe_f9050012, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050012",
++                                          "Initial value of halfword latch at 0xf9050012");
++    object_class_property_add(oc, "probe-f9050056", "uint16",
++                              db2020_get_probe_f9050056,
++                              db2020_set_probe_f9050056, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f9050056",
++                                          "Initial value of halfword latch at 0xf9050056");
++    object_class_property_add(oc, "probe-f905005c", "uint16",
++                              db2020_get_probe_f905005c,
++                              db2020_set_probe_f905005c, NULL, NULL);
++    object_class_property_set_description(oc, "probe-f905005c",
++                                          "Initial value of halfword latch at 0xf905005c");
++    object_class_property_add(oc, "probe-fb06000c", "uint16",
++                              db2020_get_probe_fb06000c,
++                              db2020_set_probe_fb06000c, NULL, NULL);
++    object_class_property_set_description(oc, "probe-fb06000c",
++                                          "Enable UART init latches at 0xfb060000/0xfb070000/0xfb080000");
+ }
+ 
+ DEFINE_MACHINE_EXTENDED("db2020-k800i", MACHINE, DB2020K800iMachineState,
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index b421d79..a8b4deb 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -1,6 +1,8 @@
+ arm_common_ss = ss.source_set()
+ arm_common_ss.add(when: 'CONFIG_DB2020_K800I',
+-                  if_true: files('db2020-k800i.c'))
++                  if_true: files('db2020-k800i.c', 'db2010-contract.c',
++                                 'db2010-hash.c', 'db2010-kgen.c',
++                                 'db2010-rtc-retained.c'))
+ subdir('db2010-faad2')
+ subdir('db2010-opencore-amrnb')
+ # Scalar Layer III history must continue identically across host architectures.
+diff --git a/hw/block/pflash_cfi01.c b/hw/block/pflash_cfi01.c
+index a13b919..aaf01d1 100644
+--- a/hw/block/pflash_cfi01.c
++++ b/hw/block/pflash_cfi01.c
+@@ -56,6 +56,7 @@
+ 
+ #define PFLASH_BE          0
+ #define PFLASH_SECURE      1
++#define PFLASH_OTP0_OFFSET 0x100
+ 
+ struct PFlashCFI01 {
+     /*< private >*/
+@@ -77,6 +78,8 @@ struct PFlashCFI01 {
+     uint16_t ident1;
+     uint16_t ident2;
+     uint16_t ident3;
++    bool has_otp0;
++    uint16_t otp0[PFLASH_CFI01_OTP0_WORDS];
+     uint8_t cfi_table[0x52];
+     uint64_t counter;
+     uint32_t writeblock_size;
+@@ -310,6 +313,12 @@ static uint32_t pflash_read(PFlashCFI01 *pfl, hwaddr offset,
+         trace_pflash_read_status(pfl->name, ret);
+         break;
+     case 0x90:
++        if (pfl->has_otp0 && width == 2 && !(offset & 1) &&
++            offset >= PFLASH_OTP0_OFFSET &&
++            offset < PFLASH_OTP0_OFFSET + sizeof(pfl->otp0)) {
++            ret = pfl->otp0[(offset - PFLASH_OTP0_OFFSET) / 2];
++            break;
++        }
+         if (!pfl->device_width) {
+             /* Preserve old behavior if device width not specified */
+             boff = offset & 0xFF;
+@@ -989,6 +998,14 @@ MemoryRegion *pflash_cfi01_get_memory(PFlashCFI01 *fl)
+     return &fl->mem;
+ }
+ 
++void pflash_cfi01_set_otp0(PFlashCFI01 *fl,
++                           const uint16_t words[PFLASH_CFI01_OTP0_WORDS])
++{
++    assert(fl->ro && fl->bank_width == 2);
++    memcpy(fl->otp0, words, sizeof(fl->otp0));
++    fl->has_otp0 = true;
++}
++
+ /*
+  * Handle -drive if=pflash for machines that use properties.
+  * If @dinfo is null, do nothing.
+diff --git a/include/hw/block/flash.h b/include/hw/block/flash.h
+index 3671f01..268d454 100644
+--- a/include/hw/block/flash.h
++++ b/include/hw/block/flash.h
+@@ -9,6 +9,7 @@
+ /* pflash_cfi01.c */
+ 
+ #define TYPE_PFLASH_CFI01 "cfi.pflash01"
++#define PFLASH_CFI01_OTP0_WORDS 9
+ OBJECT_DECLARE_SIMPLE_TYPE(PFlashCFI01, PFLASH_CFI01)
+ 
+ 
+@@ -23,6 +24,8 @@ PFlashCFI01 *pflash_cfi01_register(hwaddr base,
+                                    int be);
+ BlockBackend *pflash_cfi01_get_blk(PFlashCFI01 *fl);
+ MemoryRegion *pflash_cfi01_get_memory(PFlashCFI01 *fl);
++void pflash_cfi01_set_otp0(PFlashCFI01 *fl,
++                           const uint16_t words[PFLASH_CFI01_OTP0_WORDS]);
+ void pflash_cfi01_legacy_drive(PFlashCFI01 *dev, DriveInfo *dinfo);
+ 
+ /* pflash_cfi02.c */
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index 80c44b6..b44cdd7 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -243,6 +243,7 @@ struct CPUArchState;
+ typedef struct ARMBoardHooks {
+     void *opaque;
+     bool research_guards;
++    bool wfi_nop;
+     bool (*instruction_needed)(void *opaque, uint32_t pc, uint32_t insn, bool thumb);
+     void (*instruction)(void *opaque, struct CPUArchState *env,
+                         unsigned size, uint32_t instruction);
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index fd73e81..db71349 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -422,6 +422,10 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
+         env->board_hooks->wfi(env->board_hooks->opaque, env, insn_len);
+     }
+ 
++    if (!target_el && env->board_hooks && env->board_hooks->wfi_nop) {
++        return;
++    }
++
+     if (cpu_has_work(cs)) {
+         /* Don't bother to go into our "low power state" if
+          * we would just wake up immediately.

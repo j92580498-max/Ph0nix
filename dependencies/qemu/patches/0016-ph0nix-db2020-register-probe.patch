@@ -1,0 +1,85 @@
+diff --git a/hw/arm/db2020-k800i.c b/hw/arm/db2020-k800i.c
+index 9bdeb34..cd48d4e 100644
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -14,6 +14,7 @@
+ #define DB2020_ADDRESS_SPACE_SIZE (1ULL << 32)
+ #define DB2020_EARLY_RAM_BASE 0xf3000000ULL
+ #define DB2020_EARLY_RAM_SIZE (4 * KiB)
++#define DB2020_PROBE_REG_ADDR 0x14000000U
+ #define DB2020_TCM_BASE_MASK 0xfffff000U
+ #define DB2020_TCM_ENABLE 1U
+ OBJECT_DECLARE_SIMPLE_TYPE(DB2020K800iMachineState, DB2020_K800I_MACHINE)
+@@ -34,6 +35,8 @@ struct DB2020K800iMachineState {
+     MemoryRegion tcm[ARRAY_SIZE(db2020_tcm_banks)];
+     uint32_t tcm_config[ARRAY_SIZE(db2020_tcm_banks)];
+     uint64_t ram_base;
++    uint32_t probe_reg_value;
++    bool probe_reg_enabled;
+     bool early_stack_ram;
+     bool early_tcm;
+ };
+@@ -42,6 +45,15 @@ static MemTxResult db2020_unmapped_read(void *opaque, hwaddr addr,
+                                        uint64_t *value, unsigned size,
+                                        MemTxAttrs attrs)
+ {
++    DB2020K800iMachineState *state = opaque;
++
++    if (state->probe_reg_enabled && addr == DB2020_PROBE_REG_ADDR && size == 4) {
++        *value = state->probe_reg_value;
++        qemu_log_mask(LOG_UNIMP, "db2020-k800i: probe read addr=0x%08" PRIx64
++                      " size=%u value=0x%08" PRIx32 "\n", (uint64_t)addr,
++                      size, state->probe_reg_value);
++        return MEMTX_OK;
++    }
+     qemu_log_mask(LOG_UNIMP, "db2020-k800i: unmapped read addr=0x%08" PRIx64
+                   " size=%u\n", (uint64_t)addr, size);
+     *value = 0;
+@@ -80,6 +92,26 @@ static void db2020_set_ram_base(Object *obj, Visitor *visitor, const char *name,
+     visit_type_uint64(visitor, name, &DB2020_K800I_MACHINE(obj)->ram_base, errp);
+ }
+ 
++static void db2020_get_probe_reg(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint32_t value = DB2020_K800I_MACHINE(obj)->probe_reg_value;
++
++    visit_type_uint32(visitor, name, &value, errp);
++}
++
++static void db2020_set_probe_reg(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t value;
++
++    if (visit_type_uint32(visitor, name, &value, errp)) {
++        state->probe_reg_value = value;
++        state->probe_reg_enabled = true;
++    }
++}
++
+ static bool db2020_get_early_stack_ram(Object *obj, Error **errp)
+ {
+     return DB2020_K800I_MACHINE(obj)->early_stack_ram;
+@@ -197,7 +229,7 @@ static void db2020_k800i_init(MachineState *machine)
+     }
+ 
+     memory_region_init_io(&state->unmapped, OBJECT(machine),
+-                          &db2020_unmapped_ops, NULL, "db2020-k800i.unmapped",
++                          &db2020_unmapped_ops, state, "db2020-k800i.unmapped",
+                           DB2020_ADDRESS_SPACE_SIZE);
+     memory_region_add_subregion_overlap(system_memory, 0, &state->unmapped, -1);
+     memory_region_add_subregion(system_memory, state->ram_base, machine->ram);
+@@ -246,6 +278,11 @@ static void db2020_k800i_class_init(MachineClass *mc)
+                                    db2020_get_early_tcm, db2020_set_early_tcm);
+     object_class_property_set_description(oc, "early-tcm",
+                                           "Probe ARM926 TCM (default off)");
++    object_class_property_add(oc, "probe-14000000", "uint32",
++                              db2020_get_probe_reg, db2020_set_probe_reg,
++                              NULL, NULL);
++    object_class_property_set_description(oc, "probe-14000000",
++                                          "Override 32-bit bus reads at 0x14000000");
+ }
+ 
+ DEFINE_MACHINE_EXTENDED("db2020-k800i", MACHINE, DB2020K800iMachineState,
