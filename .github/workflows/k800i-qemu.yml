@@ -13,7 +13,6 @@ concurrency:
   cancel-in-progress: true
 jobs:
   engine:
-    if: github.repository == 'j92580498-max/Ph0nix'
     runs-on: [self-hosted, Linux, X64, ph0nix-owner]
     timeout-minutes: 60
     env:
