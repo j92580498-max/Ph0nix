@@ -1,0 +1,148 @@
+--- a/hw/arm/db2020-k800i.c
++++ b/hw/arm/db2020-k800i.c
+@@ -346,6 +346,7 @@
+     uint32_t *probe_fa_dsp;
+     uint64_t probe_fa_dsp_writes;
+     uint64_t probe_fa_dsp_reads;
++    uint64_t probe_fa_irq_count;
+     uint32_t keypad_control;
+     uint16_t probe_f500_control_value;
+     DB2010Hash probe_hash_state;
+@@ -423,6 +424,9 @@
+     bool probe_f90b0000_enabled;
+     bool probe_f904_low_enabled;
+     bool probe_fa_enabled;
++    bool probe_fa_irq;
++    unsigned probe_fa_irq_bank;
++    unsigned probe_fa_irq_line;
+     bool probe_latch_all;
+     bool probe_hash;
+     bool probe_f500_control;
+@@ -1719,6 +1723,30 @@
+ }
+ 
+ /*
++ * Nothing in the K800i trace shows how MAIN learns that the DSP finished a
++ * memory-port command, and the generic probe only clears 0x24. probe-fa-irq
++ * raises one INTC line on every completed store or load, so the real completion
++ * route can be found by sweeping fa-irq-bank/fa-irq-line instead of guessing it
++ * in the model: it stays off by default and needs probe-intc to be observable.
++ */
++static void db2020_fa_raise_irq(DB2020K800iMachineState *state)
++{
++    if (!state->probe_fa_irq ||
++        state->probe_fa_irq_bank >= DB2020_PROBE_INTC_BANKS ||
++        state->probe_fa_irq_line >= DB2020_PROBE_INTC_LINES) {
++        return;
++    }
++    state->probe_fa_irq_count++;
++    state->probe_intc_pending[state->probe_fa_irq_bank] |=
++        1u << state->probe_fa_irq_line;
++    qemu_log_mask(LOG_UNIMP,
++                  "db2020-k800i: FA dsp irq bank=%u line=%u (n=%" PRIu64 ")\n",
++                  state->probe_fa_irq_bank, state->probe_fa_irq_line,
++                  state->probe_fa_irq_count);
++    db2020_intc_update_irq(state);
++}
++
++/*
+  * The W580 model of the same SoC keeps 0xfa040000..0xfa0400ff as a passive
+  * latch except for the DSP memory port: 0x28 holds an address in halfwords,
+  * 0x2c the data and 0x24 the command (1 stores, 2 loads, then self-clears).
+@@ -1787,6 +1815,7 @@
+                           state->probe_fa_dsp_writes,
+                           state->probe_fa_dsp_reads);
+             db2020_fa_latch_set(state, DB2020_PROBE_FA_DSP_CMD, 4, 0);
++            db2020_fa_raise_irq(state);
+             return true;
+         }
+     }
+@@ -3032,6 +3061,7 @@
+     memset(state->probe_fa_latch, 0, sizeof(state->probe_fa_latch));
+     state->probe_fa_dsp_writes = 0;
+     state->probe_fa_dsp_reads = 0;
++    state->probe_fa_irq_count = 0;
+     state->keypad_control = 0;
+     state->probe_f500_control_value = 0;
+     dbhash_reset(&state->probe_hash_state);
+@@ -3529,6 +3559,58 @@
+     DB2020_K800I_MACHINE(obj)->probe_fa_enabled = enable;
+ }
+ 
++static bool db2020_get_probe_fa_irq(Object *obj, Error **errp)
++{
++    return DB2020_K800I_MACHINE(obj)->probe_fa_irq;
++}
++
++static void db2020_set_probe_fa_irq(Object *obj, bool enable, Error **errp)
++{
++    DB2020_K800I_MACHINE(obj)->probe_fa_irq = enable;
++}
++
++static void db2020_get_fa_irq_bank(Object *obj, Visitor *visitor,
++                                   const char *name, void *opaque,
++                                   Error **errp)
++{
++    uint32_t bank = DB2020_K800I_MACHINE(obj)->probe_fa_irq_bank;
++
++    visit_type_uint32(visitor, name, &bank, errp);
++}
++
++static void db2020_set_fa_irq_bank(Object *obj, Visitor *visitor,
++                                   const char *name, void *opaque,
++                                   Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t bank;
++
++    if (visit_type_uint32(visitor, name, &bank, errp)) {
++        state->probe_fa_irq_bank = bank;
++    }
++}
++
++static void db2020_get_fa_irq_line(Object *obj, Visitor *visitor,
++                                   const char *name, void *opaque,
++                                   Error **errp)
++{
++    uint32_t line = DB2020_K800I_MACHINE(obj)->probe_fa_irq_line;
++
++    visit_type_uint32(visitor, name, &line, errp);
++}
++
++static void db2020_set_fa_irq_line(Object *obj, Visitor *visitor,
++                                   const char *name, void *opaque,
++                                   Error **errp)
++{
++    DB2020K800iMachineState *state = DB2020_K800I_MACHINE(obj);
++    uint32_t line;
++
++    if (visit_type_uint32(visitor, name, &line, errp)) {
++        state->probe_fa_irq_line = line;
++    }
++}
++
+ static bool db2020_get_probe_latch_all(Object *obj, Error **errp)
+ {
+     return DB2020_K800I_MACHINE(obj)->probe_latch_all;
+@@ -4226,6 +4308,21 @@
+                                    db2020_set_probe_fa);
+     object_class_property_set_description(oc, "probe-fa",
+                                           "Probe FA interface startup registers (default off)");
++    object_class_property_add_bool(oc, "probe-fa-irq",
++                                   db2020_get_probe_fa_irq,
++                                   db2020_set_probe_fa_irq);
++    object_class_property_set_description(oc, "probe-fa-irq",
++                                          "Raise an INTC line on every completed DSP memory-port command (default off)");
++    object_class_property_add(oc, "fa-irq-bank", "uint32",
++                              db2020_get_fa_irq_bank, db2020_set_fa_irq_bank,
++                              NULL, NULL);
++    object_class_property_set_description(oc, "fa-irq-bank",
++                                          "INTC bank of the DSP completion line (default 0)");
++    object_class_property_add(oc, "fa-irq-line", "uint32",
++                              db2020_get_fa_irq_line, db2020_set_fa_irq_line,
++                              NULL, NULL);
++    object_class_property_set_description(oc, "fa-irq-line",
++                                          "INTC line of the DSP completion interrupt (default 0)");
+     object_class_property_add_bool(oc, "probe-latch-all",
+                                    db2020_get_probe_latch_all,
+                                    db2020_set_probe_latch_all);

@@ -796,6 +796,13 @@
       "files": {
         "hw/arm/db2020-k800i.c": "046afe779201f6131d600aa7511bc58967bd37bf0687e8939a8e7aef5585ab91"
       }
+    },
+    {
+      "path": "patches/0038-ph0nix-db2020-fa-irq.patch",
+      "sha256": "59c7427e45011684677629727b7e1f28862283bd05af28181f9e3077d6f3de25",
+      "files": {
+        "hw/arm/db2020-k800i.c": "51ee6cefd7cb9b88378dfd7e293738b25e7002731024fd836cc2487d1fb56a97"
+      }
     }
   ],
   "original_fork_commit": "0e1b026cf74a271e04fecc8922998885e6c9181c"

@@ -636,7 +636,8 @@ FA_EXPECTED = (
     'FA read addr=0xfa04002c size=4 value=0xdead0001',
     'FA read addr=0xfa040024 size=4 value=0x00000000',
 )
-FA_FORBIDDEN = ('unmapped write addr=0xfa040', 'unmapped read addr=0xfa040')
+FA_FORBIDDEN = ('unmapped write addr=0xfa040', 'unmapped read addr=0xfa040',
+                'FA dsp irq')
 
 
 def check_pdi(engine):
@@ -647,6 +648,70 @@ def check_pdi(engine):
 def check_fa(engine):
     check_payload(engine, 'db2020-k800i,probe-fa=on', FA_PAYLOAD,
                   FA_EXPECTED, FA_FORBIDDEN)
+
+
+def fa_irq_payload():
+    """Unmask INTC banks 0 and 1, then complete one DSP store command.
+
+    Bank 1 keeps every line masked after reset, so the raised line only reaches
+    the CPU IRQ pin once the payload clears MIR first.
+    """
+    instructions = []
+    literals = []
+
+    def ldr(register, value):
+        literals.append(value)
+        instructions.append([0xE59F0000 | (register << 12), len(literals) - 1])
+
+    def emit(word):
+        instructions.append([word, None])
+
+    for mir in (0xFB020104, 0xFB020204):
+        ldr(0, mir)
+        emit(0xE3A01000)            # mov r1, #0
+        emit(0xE5801000)            # str r1, [r0]
+    ldr(0, 0xFA040028)
+    ldr(1, 0x00008021)
+    emit(0xE5801000)                # str r1, [r0]
+    ldr(2, 0xDEAD0001)
+    emit(0xE5802004)                # str r2, [r0, #4]
+    emit(0xE3A03001)                # mov r3, #1
+    emit(0xE5003004)                # str r3, [r0, #-4]  command: store
+    emit(0xEAFFFFFE)                # b .
+    emit(0xE1A00000)                # padding keeps every literal offset positive
+    emit(0xE1A00000)
+    count = len(instructions)
+    payload = []
+    for index, (word, literal) in enumerate(instructions):
+        if literal is None:
+            payload.append(word)
+        else:
+            target = count + literal
+            payload.append(word | ((target * 4 - (index * 4 + 8)) & 0xFFF))
+    payload.extend(literals)
+    return tuple(payload)
+
+
+FA_IRQ_EXPECTED = (
+    'INTC write addr=0xfb020204 size=4 value=0x00000000',
+    'FA dsp store index=0x004010 data=0xdead0001',
+    'FA dsp irq bank=1 line=5 (n=1)',
+    'IRQ pending=00000000/00000020/00000000 mask=00000000/00000000/ffffffff '
+    'status=10000000/00000020/00000000 level=1',
+)
+
+
+def check_fa_irq(engine):
+    """probe-fa-irq must carry a DSP completion from the mailbox to the CPU pin."""
+    check_payload(engine, 'db2020-k800i,probe-fa=on,probe-intc=on,'
+                  'probe-fa-irq=on,fa-irq-bank=1,fa-irq-line=5',
+                  fa_irq_payload(), FA_IRQ_EXPECTED,
+                  ('unmapped write addr=0xfa040', 'unmapped read addr=0xfa040'))
+    # Out-of-range routes stay silent instead of aborting the machine.
+    check_payload(engine, 'db2020-k800i,probe-fa=on,probe-intc=on,'
+                  'probe-fa-irq=on,fa-irq-line=32',
+                  fa_irq_payload(), ('FA dsp store index=0x004010',),
+                  ('FA dsp irq', 'level=1'))
 
 
 def check_diagnostic_profile(engine):
@@ -675,5 +740,6 @@ if __name__ == '__main__':
     main(engine)
     check_pdi(engine)
     check_fa(engine)
+    check_fa_irq(engine)
     check_diagnostic_profile(engine)
     print('DB2020 K800i probe regression passed.')
