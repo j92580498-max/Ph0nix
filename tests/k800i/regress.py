@@ -649,6 +649,25 @@ def check_fa(engine):
                   FA_EXPECTED, FA_FORBIDDEN)
 
 
+def check_diagnostic_profile(engine):
+    """The full K800i diagnostic boot profile must be accepted by the machine."""
+    profile = Path(__file__).with_name('diagnostic-profile.txt').read_text().strip()
+    command = [engine, '-machine', profile, '-m', '16M', '-nodefaults',
+               '-display', 'none', '-S']
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True)
+    try:
+        _, stderr = process.communicate(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        _, stderr = process.communicate(timeout=10)
+    else:
+        raise SystemExit(f'diagnostic profile stopped early ({process.returncode}):\n{stderr}')
+    for marker in ('not found', 'invalid', 'unrecognized', 'unsupported'):
+        if marker in stderr:
+            raise SystemExit(f'diagnostic profile rejected: {marker}\n{stderr}')
+
+
 if __name__ == '__main__':
     if len(sys.argv) != 2:
         raise SystemExit('usage: regress.py <qemu-system-arm>')
@@ -656,4 +675,5 @@ if __name__ == '__main__':
     main(engine)
     check_pdi(engine)
     check_fa(engine)
+    check_diagnostic_profile(engine)
     print('DB2020 K800i probe regression passed.')
