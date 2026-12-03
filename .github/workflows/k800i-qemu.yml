@@ -105,11 +105,16 @@ jobs:
           timeout 3 "$engine" -machine db2020-k800i -nodefaults -display none \
             -vnc 127.0.0.1:5901 -monitor none -serial none || test $? -eq 124
           echo 'VNC engine started.'
+      - name: Stage the Linux engines
+        run: |
+          stage="$RUNNER_TEMP/artifacts"
+          mkdir -p "$stage"
+          cp qemu/build/qemu-system-arm "$stage/qemu-system-arm-headless"
+          cp "$RUNNER_TEMP/gui-build/qemu-system-arm" "$stage/qemu-system-arm-vnc"
+          ls -l "$stage"
       - name: Upload the Linux engines
         uses: actions/upload-artifact@v4
         with:
           name: qemu-system-arm-linux-x64
           if-no-files-found: error
-          path: |
-            qemu/build/qemu-system-arm
-            ${{ runner.temp }}/gui-build/qemu-system-arm
+          path: ${{ runner.temp }}/artifacts/*
