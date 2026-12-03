@@ -87,3 +87,34 @@ jobs:
           timeout 3 "$engine" -machine db2020-k800i,probe-pdi=on \
             -nodefaults -display none -monitor none -serial none || test $? -eq 124
           echo 'DB2020 K800i engine built and started.'
+      - name: Build a VNC-capable engine for screen viewing
+        run: |
+          build="$RUNNER_TEMP/gui-build"
+          rm -rf "$build"
+          mkdir -p "$build"
+          cd "$build"
+          args=$(python3 -c '
+import json, os
+lock = json.load(open(os.environ["GITHUB_WORKSPACE"] + "/dependencies/qemu/source-lock.json"))
+drop = {"--disable-vnc", "--disable-gtk", "--disable-sdl"}
+print(" ".join([a for a in lock["configure"] if a not in drop] + ["--enable-vnc"]))
+')
+          echo "configure: $args"
+          "$GITHUB_WORKSPACE/qemu/configure" --python="$(command -v python3)" $args
+          ninja -j "$(nproc)" qemu-system-arm
+          sha256sum qemu-system-arm
+      - name: Smoke test the VNC engine
+        run: |
+          engine="$RUNNER_TEMP/gui-build/qemu-system-arm"
+          "$engine" -machine help | grep -E '^db2020-k800i\s' >/dev/null
+          timeout 3 "$engine" -machine db2020-k800i -nodefaults -display none \
+            -vnc 127.0.0.1:5901 -monitor none -serial none || test $? -eq 124
+          echo 'VNC engine started.'
+      - name: Upload the Linux engines
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-system-arm-linux-x64
+          if-no-files-found: error
+          path: |
+            qemu/build/qemu-system-arm
+            ${{ runner.temp }}/gui-build/qemu-system-arm
