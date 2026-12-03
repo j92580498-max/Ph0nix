@@ -93,12 +93,7 @@ jobs:
           rm -rf "$build"
           mkdir -p "$build"
           cd "$build"
-          args=$(python3 -c '
-import json, os
-lock = json.load(open(os.environ["GITHUB_WORKSPACE"] + "/dependencies/qemu/source-lock.json"))
-drop = {"--disable-vnc", "--disable-gtk", "--disable-sdl"}
-print(" ".join([a for a in lock["configure"] if a not in drop] + ["--enable-vnc"]))
-')
+          args=$(python3 -c 'import json,os;l=json.load(open(os.environ["GITHUB_WORKSPACE"]+"/dependencies/qemu/source-lock.json"));d={"--disable-vnc","--disable-gtk","--disable-sdl"};print(" ".join([a for a in l["configure"] if a not in d]+["--enable-vnc"]))')
           echo "configure: $args"
           "$GITHUB_WORKSPACE/qemu/configure" --python="$(command -v python3)" $args
           ninja -j "$(nproc)" qemu-system-arm
