@@ -77,6 +77,8 @@ jobs:
           pkg-config --modversion glib-2.0 gmodule-2.0 pixman-1
       - name: Build qemu-system-arm
         run: python3 -m db2010.development.build --jobs "$(nproc)"
+      - name: Run the K800i probe regressions
+        run: python3 tests/k800i/regress.py qemu/build/qemu-system-arm
       - name: Smoke test the DB2020 K800i machine
         run: |
           engine=qemu/build/qemu-system-arm
